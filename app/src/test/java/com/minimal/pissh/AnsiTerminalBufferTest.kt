@@ -3,6 +3,7 @@ package com.minimal.pissh
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -280,5 +281,229 @@ class AnsiTerminalBufferTest {
         assertEquals(listOf("shell line 1", "pi$ "), restoredLines.map { it.text })
         assertEquals(1, buffer.currentCursorRow)
         assertEquals(4, buffer.currentCursorCol)
+    }
+
+    @Test
+    fun `ignores Kitty keyboard protocol and modifyOtherKeys without triggering SCORC or SGR`() {
+        val buffer = AnsiTerminalBuffer(initialCols = 60, initialRows = 24)
+        // Save cursor at (0, 0) implicitly, then move to row 5, col 10
+        buffer.appendBytes("\u001B[6;11H".toByteArray(Charsets.UTF_8))
+        assertEquals(5, buffer.currentCursorRow)
+        assertEquals(10, buffer.currentCursorCol)
+
+        // Kitty keyboard protocol sequences (>1u, =1;1u, <u, ?u) and modifyOtherKeys (>4;2m)
+        buffer.appendBytes("\u001B[>1u\u001B[=1;1u\u001B[<u\u001B[?u\u001B[>4;2mTyped".toByteArray(Charsets.UTF_8))
+        assertEquals(5, buffer.currentCursorRow)
+        assertEquals(15, buffer.currentCursorCol)
+        assertEquals("Typed", buffer.snapshot()[5].text.trim())
+
+        // modifyOtherKeys >4;2m must not apply underline or faint SGR
+        val span = buffer.snapshot()[5].spanStyles.firstOrNull { it.item.textDecoration == TextDecoration.Underline || it.item.color == FaintTerminalFgColor }
+        assertEquals(null, span)
+    }
+
+    @Test
+    fun `bare LF preserves column while CRLF and LNM reset column to zero`() {
+        val buffer = AnsiTerminalBuffer(initialCols = 40, initialRows = 10)
+        buffer.appendBytes("ABCDE\nFG".toByteArray(Charsets.UTF_8))
+        assertEquals(1, buffer.currentCursorRow)
+        assertEquals(7, buffer.currentCursorCol)
+        assertEquals("     FG", buffer.snapshot()[1].text)
+
+        // Enable LNM (CSI 20 h): bare LF resets column to 0
+        buffer.appendBytes("\u001B[20h\nHI".toByteArray(Charsets.UTF_8))
+        assertEquals(2, buffer.currentCursorRow)
+        assertEquals(2, buffer.currentCursorCol)
+        assertEquals("HI", buffer.snapshot()[2].text)
+
+        // Disable LNM (CSI 20 l)
+        buffer.appendBytes("\u001B[20l\r\nJK".toByteArray(Charsets.UTF_8))
+        assertEquals(3, buffer.currentCursorRow)
+        assertEquals(2, buffer.currentCursorCol)
+    }
+
+    @Test
+    fun `alt screen resize shrinks lines to rows so stale bottom rows cannot linger`() {
+        val buffer = AnsiTerminalBuffer(initialCols = 60, initialRows = 40)
+        buffer.appendBytes("\u001B[?1049h".toByteArray(Charsets.UTF_8))
+        buffer.appendBytes("\u001B[38;1H> stale input".toByteArray(Charsets.UTF_8))
+        assertEquals(38, buffer.snapshot().size)
+
+        // Soft keyboard opens, shrinking viewport from 40 to 20 rows
+        buffer.resize(60, 20)
+        val snap = buffer.captureSnapshot()
+        assertEquals(20, snap.lines.size)
+        assertEquals(0, snap.viewportTop)
+        assertTrue(snap.cursorRow in 0 until 20)
+    }
+
+    @Test
+    fun `cursor movement clamps to viewport and scroll region without climbing into scrollback`() {
+        val buffer = AnsiTerminalBuffer(initialCols = 40, initialRows = 5)
+        // Generate 8 lines so viewportTop moves to 3 (rows 3..7 visible)
+        for (i in 0..7) {
+            buffer.appendBytes("line$i".toByteArray(Charsets.UTF_8))
+            if (i < 7) buffer.appendBytes("\r\n".toByteArray(Charsets.UTF_8))
+        }
+        assertEquals(3, buffer.currentViewportTop)
+        assertEquals(7, buffer.currentCursorRow)
+
+        // CSI 99 A and CSI 99 F must stop at viewportTop (3), not climb into scrollback (0..2)
+        buffer.appendBytes("\u001B[99A".toByteArray(Charsets.UTF_8))
+        assertEquals(3, buffer.currentCursorRow)
+        buffer.appendBytes("\u001B[99F".toByteArray(Charsets.UTF_8))
+        assertEquals(3, buffer.currentCursorRow)
+        assertEquals(0, buffer.currentCursorCol)
+
+        // CSI 999 B / E / H / d must clamp to viewportTop + rows - 1 (row 7) and not allocate runaway lines
+        buffer.appendBytes("\u001B[999B".toByteArray(Charsets.UTF_8))
+        assertEquals(7, buffer.currentCursorRow)
+        assertEquals(8, buffer.snapshot().size)
+
+        buffer.appendBytes("\u001B[999;1H".toByteArray(Charsets.UTF_8))
+        assertEquals(7, buffer.currentCursorRow)
+        assertEquals(8, buffer.snapshot().size)
+
+        buffer.appendBytes("\u001B[999d".toByteArray(Charsets.UTF_8))
+        assertEquals(7, buffer.currentCursorRow)
+        assertEquals(8, buffer.snapshot().size)
+    }
+
+    @Test
+    fun `CSI 2J preserves scrollback and cursor position while CSI 3J clears scrollback`() {
+        val buffer = AnsiTerminalBuffer(initialCols = 40, initialRows = 5)
+        for (i in 0..6) {
+            buffer.appendBytes("hist$i".toByteArray(Charsets.UTF_8))
+            if (i < 6) buffer.appendBytes("\r\n".toByteArray(Charsets.UTF_8))
+        }
+        assertEquals(2, buffer.currentViewportTop)
+        // Move cursor to viewport row 2, col 4 (absolute row 4, col 4)
+        buffer.appendBytes("\u001B[3;5H".toByteArray(Charsets.UTF_8))
+        assertEquals(4, buffer.currentCursorRow)
+        assertEquals(4, buffer.currentCursorCol)
+
+        // CSI 2J clears visible viewport without moving cursor and keeps scrollback lines 0..1
+        buffer.appendBytes("\u001B[2J".toByteArray(Charsets.UTF_8))
+        assertEquals(4, buffer.currentCursorRow)
+        assertEquals(4, buffer.currentCursorCol)
+        assertEquals(2, buffer.currentViewportTop)
+        val after2J = buffer.snapshot().map { it.text }
+        assertEquals("hist0", after2J[0])
+        assertEquals("hist1", after2J[1])
+
+        // CSI 3J clears scrollback above viewportTop
+        buffer.appendBytes("\u001B[3J".toByteArray(Charsets.UTF_8))
+        assertEquals(0, buffer.currentViewportTop)
+        assertEquals(2, buffer.currentCursorRow)
+    }
+
+    @Test
+    fun `parses ISO-8613-6 colon SGR subparameters without resetting style`() {
+        val buffer = AnsiTerminalBuffer()
+        val seq = "\u001B[38:2::255:128:0;48:2::20:40:60;4:3;58:2::10:20:30mStyled\u001B[0m"
+        val lines = buffer.appendBytes(seq.toByteArray(Charsets.UTF_8))
+        assertEquals("Styled", lines[0].text)
+        val span = lines[0].spanStyles.firstOrNull()
+        assertNotNull(span)
+        assertEquals(Color(255, 128, 0), span?.item?.color)
+        assertEquals(Color(20, 40, 60), span?.item?.background)
+        assertEquals(TextDecoration.Underline, span?.item?.textDecoration)
+    }
+
+    @Test
+    fun `handles CSI b REP to repeat preceding graphic character`() {
+        val buffer = AnsiTerminalBuffer(initialCols = 40, initialRows = 10)
+        val lines = buffer.appendBytes("─\u001B[9b".toByteArray(Charsets.UTF_8))
+        assertEquals("─".repeat(10), lines[0].text)
+        assertEquals(10, buffer.currentCursorCol)
+    }
+
+    @Test
+    fun `handles wide BMP and supplementary emojis cleanly and strips pad on selection extract`() {
+        val buffer = AnsiTerminalBuffer(initialCols = 20, initialRows = 5)
+        // '✨' (width 2) + '🤖' (width 2) + 'A'
+        val lines = buffer.appendBytes("✨🤖A".toByteArray(Charsets.UTF_8))
+        assertEquals(5, buffer.currentCursorCol)
+        val extracted = TerminalSelection(0, 0, 0, 4).extractText(lines)
+        assertEquals("✨🤖A", extracted)
+
+        // Wide char at col 19 (last column of 20-col terminal) wraps cleanly onto next row
+        buffer.appendBytes("\r\n".toByteArray(Charsets.UTF_8))
+        val wrapped = buffer.appendBytes("${"a".repeat(19)}🤖".toByteArray(Charsets.UTF_8))
+        assertEquals("a".repeat(19), wrapped[1].text)
+        assertEquals("🤖", wrapped[2].text)
+        assertEquals(2, buffer.currentCursorRow)
+        assertEquals(2, buffer.currentCursorCol)
+    }
+
+    @Test
+    fun `replies to DECRQM, DA2, XTWINOPS 18t, OSC 10 and 11, and tracks bracketed paste`() {
+        val buffer = AnsiTerminalBuffer(initialCols = 80, initialRows = 24)
+        val replies = mutableListOf<String>()
+        buffer.onResponse = { bytes -> replies.add(String(bytes, Charsets.UTF_8)) }
+
+        buffer.appendBytes("\u001B[?2026h\u001B[?2026\$p".toByteArray(Charsets.UTF_8))
+        buffer.appendBytes("\u001B[>c".toByteArray(Charsets.UTF_8))
+        buffer.appendBytes("\u001B[18t".toByteArray(Charsets.UTF_8))
+        buffer.appendBytes("\u001B]10;?\u0007".toByteArray(Charsets.UTF_8))
+        buffer.appendBytes("\u001B]11;?\u001B\\".toByteArray(Charsets.UTF_8))
+        buffer.appendBytes("\u001B[?2004h".toByteArray(Charsets.UTF_8))
+
+        assertTrue(buffer.isBracketedPaste)
+        assertEquals(
+            listOf(
+                "\u001B[?2026;1\$y",
+                "\u001B[>0;10;1c",
+                "\u001B[8;24;80t",
+                "\u001B]10;rgb:e6e6/eded/f3f3\u0007",
+                "\u001B]11;rgb:0d0d/1111/1717\u001B\\"
+            ),
+            replies
+        )
+
+        buffer.appendBytes("\u001B[?2004l".toByteArray(Charsets.UTF_8))
+        assertFalse(buffer.isBracketedPaste)
+    }
+
+    @Test
+    fun `simulates agy TUI session with probes, resize shrink, sync output, and typed echo`() {
+        val buffer = AnsiTerminalBuffer(initialCols = 50, initialRows = 30)
+        val replies = mutableListOf<String>()
+        buffer.onResponse = { bytes -> replies.add(String(bytes, Charsets.UTF_8)) }
+
+        // Startup: alt-screen, Kitty keyboard protocol, modifyOtherKeys, bracketed paste, capability queries
+        buffer.appendBytes(
+            ("\u001B[?1049h\u001B[?2004h\u001B[>1u\u001B[>4;2m" +
+                "\u001B[>c\u001B[18t\u001B[?2026\$p").toByteArray(Charsets.UTF_8)
+        )
+        assertTrue(buffer.isInAltScreen)
+        assertEquals(3, replies.size)
+
+        // Draw initial 30-row TUI with prompt box at row 28
+        val border = "─".repeat(50)
+        buffer.appendBytes(
+            ("\u001B[?2026h\u001B[2J\u001B[H✨ agy TUI" +
+                "\u001B[28;1H$border\r\n> \u001B[30;1H$border\u001B[29;3H\u001B[?2026l").toByteArray(Charsets.UTF_8)
+        )
+        assertEquals(28, buffer.currentCursorRow)
+        assertEquals(2, buffer.currentCursorCol)
+
+        // Soft keyboard opens -> resize to 16 rows, then TUI redraws inside 16 rows
+        buffer.resize(50, 16)
+        assertEquals(16, buffer.captureSnapshot().lines.size)
+
+        // TUI uses bare \n (cud1) and REP '─' after SIGWINCH redraw, then user types "hello"
+        buffer.appendBytes(
+            ("\u001B[?2026h\u001B[2J\u001B[H✨ agy TUI" +
+                "\u001B[14;1H─\u001B[49b\n\r> hello\u001B[16;1H─\u001B[49b\u001B[15;8H\u001B[?2026l").toByteArray(Charsets.UTF_8)
+        )
+        val snap = buffer.captureSnapshot()
+        assertEquals(16, snap.lines.size)
+        assertEquals(0, snap.viewportTop)
+        assertEquals(border, snap.lines[13].text)
+        assertEquals("> hello", snap.lines[14].text)
+        assertEquals(border, snap.lines[15].text)
+        assertEquals(14, snap.cursorRow)
+        assertEquals(7, snap.cursorCol)
     }
 }

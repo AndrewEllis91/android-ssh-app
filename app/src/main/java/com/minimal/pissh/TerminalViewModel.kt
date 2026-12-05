@@ -77,7 +77,9 @@ data class TerminalUiState(
     val ptyCols: Int = 80,
     val ptyRows: Int = 24,
     val ptyWidthPx: Int = 0,
-    val ptyHeightPx: Int = 0
+    val ptyHeightPx: Int = 0,
+    val viewportTop: Int = 0,
+    val isInAltScreen: Boolean = false
 ) {
     val activeProfile: HostProfile
         get() = editingProfile ?: profiles.getOrElse(selectedProfileIndex) {
@@ -147,6 +149,16 @@ object KeyStoreCrypto {
 val DefaultTerminalFgColor = Color(0xFFE6EDF3)
 val DefaultTerminalBgColor = Color(0xFF0D1117)
 val FaintTerminalFgColor = Color(0xFF6E7681) // Grey for zsh autosuggestions
+internal const val WIDE_CHAR_PAD: Char = '\u200B'
+
+data class TerminalSnapshot(
+    val lines: List<AnnotatedString>,
+    val cursorRow: Int,
+    val cursorCol: Int,
+    val cursorVisible: Boolean,
+    val viewportTop: Int,
+    val isInAltScreen: Boolean
+)
 
 data class AnsiStyle(
     val color: Color = DefaultTerminalFgColor,
@@ -232,9 +244,19 @@ class AnsiTerminalBuffer(
     private var pendingWrap = false
     private var applicationCursorKeys = false
     private var synchronizedOutput = false
+    private var lineFeedMode = false
+    private var originMode = false
+    private var bracketedPasteMode = false
     private var savedCursorRow = 0
     private var savedCursorCol = 0
+    private var savedStyle = AnsiStyle()
+    private var savedOriginMode = false
+    private var savedAutoWrapMode = true
+    private var savedPendingWrap = false
     private var currentStyle = AnsiStyle()
+    private var lastGraphicCodePoint: Int? = null
+    private var oscKind: Char = ']'
+    private val oscBuffer = StringBuilder(256)
 
     // Alternate screen buffer state (?1049h / ?47h / ?1047h)
     private var inAltScreen = false
@@ -244,7 +266,13 @@ class AnsiTerminalBuffer(
     private var mainViewportTop = 0
     private var mainSavedCursorRow = 0
     private var mainSavedCursorCol = 0
+    private var mainSavedStyle = AnsiStyle()
+    private var mainSavedOriginMode = false
+    private var mainSavedAutoWrapMode = true
+    private var mainSavedPendingWrap = false
     private var mainStyle = AnsiStyle()
+    private var mainOriginMode = false
+    private var mainAutoWrapMode = true
     private var mainPendingWrap = false
 
     var onResponse: ((ByteArray) -> Unit)? = null
@@ -255,6 +283,9 @@ class AnsiTerminalBuffer(
     val currentCursorCol: Int
         @Synchronized get() = cursorCol
 
+    val currentViewportTop: Int
+        @Synchronized get() = viewportTop
+
     val isCursorVisible: Boolean
         @Synchronized get() = cursorVisible
 
@@ -264,8 +295,21 @@ class AnsiTerminalBuffer(
     val isApplicationCursorKeys: Boolean
         @Synchronized get() = applicationCursorKeys
 
+    val isBracketedPaste: Boolean
+        @Synchronized get() = bracketedPasteMode
+
     val isInAltScreen: Boolean
         @Synchronized get() = inAltScreen
+
+    @Synchronized
+    fun captureSnapshot(): TerminalSnapshot = TerminalSnapshot(
+        lines = snapshot(),
+        cursorRow = cursorRow,
+        cursorCol = cursorCol,
+        cursorVisible = cursorVisible,
+        viewportTop = viewportTop,
+        isInAltScreen = inAltScreen
+    )
 
     @Synchronized
     fun resize(newCols: Int, newRows: Int) {
@@ -281,8 +325,18 @@ class AnsiTerminalBuffer(
             if (cursorRow >= viewportTop + rows) {
                 viewportTop = (cursorRow - rows + 1).coerceAtLeast(0)
             }
+            val maxViewportTop = (lines.size - rows).coerceAtLeast(0)
+            if (viewportTop > maxViewportTop) {
+                viewportTop = maxViewportTop
+            }
+            if (viewportTop > cursorRow) {
+                viewportTop = cursorRow.coerceAtLeast(0)
+            }
         } else {
             viewportTop = 0
+            while (lines.size > rows) {
+                lines.removeAt(lines.size - 1)
+            }
             cursorRow = cursorRow.coerceIn(0, rows - 1)
         }
         cursorCol = cursorCol.coerceIn(0, cols - 1)
@@ -313,14 +367,13 @@ class AnsiTerminalBuffer(
         while (lines.size > maxLines) {
             lines.removeAt(0)
             cursorRow = (cursorRow - 1).coerceAtLeast(0)
-            savedCursorRow = (savedCursorRow - 1).coerceAtLeast(0)
             viewportTop = (viewportTop - 1).coerceAtLeast(0)
         }
     }
 
     @Synchronized
-    fun appendBytes(bytes: ByteArray): List<AnnotatedString> {
-        if (bytes.isEmpty()) return snapshot()
+    fun processBytes(bytes: ByteArray): Boolean {
+        if (bytes.isEmpty()) return synchronizedOutput
 
         val combined = if (leftoverBytes.isEmpty()) {
             bytes
@@ -343,6 +396,12 @@ class AnsiTerminalBuffer(
         }
 
         processChars(charBuffer)
+        return synchronizedOutput
+    }
+
+    @Synchronized
+    fun appendBytes(bytes: ByteArray): List<AnnotatedString> {
+        processBytes(bytes)
         return snapshot()
     }
 
@@ -368,9 +427,32 @@ class AnsiTerminalBuffer(
         pendingWrap = false
         applicationCursorKeys = false
         synchronizedOutput = false
+        lineFeedMode = false
+        originMode = false
+        bracketedPasteMode = false
         savedCursorRow = 0
         savedCursorCol = 0
+        savedStyle = AnsiStyle()
+        savedOriginMode = false
+        savedAutoWrapMode = true
+        savedPendingWrap = false
+        mainCursorRow = 0
+        mainCursorCol = 0
+        mainViewportTop = 0
+        mainSavedCursorRow = 0
+        mainSavedCursorCol = 0
+        mainSavedStyle = AnsiStyle()
+        mainSavedOriginMode = false
+        mainSavedAutoWrapMode = true
+        mainSavedPendingWrap = false
+        mainOriginMode = false
+        mainAutoWrapMode = true
+        mainPendingWrap = false
+        mainStyle = AnsiStyle()
         currentStyle = AnsiStyle()
+        lastGraphicCodePoint = null
+        oscKind = ']'
+        oscBuffer.setLength(0)
         state = ParserState.NORMAL
         csiParams.setLength(0)
         leftoverBytes = ByteArray(0)
@@ -389,26 +471,64 @@ class AnsiTerminalBuffer(
     }
 
     private fun processChars(chars: CharSequence) {
-        for (i in 0 until chars.length) {
+        var i = 0
+        while (i < chars.length) {
             val ch = chars[i]
             when (state) {
-                ParserState.NORMAL -> handleNormalChar(ch)
-                ParserState.ESC -> handleEscChar(ch)
-                ParserState.CSI -> handleCsiChar(ch)
+                ParserState.NORMAL -> {
+                    if (ch.code < 0x20 || ch == '\u007F') {
+                        handleNormalChar(ch)
+                        i++
+                    } else if (Character.isHighSurrogate(ch) && i + 1 < chars.length && Character.isLowSurrogate(chars[i + 1])) {
+                        val cp = Character.toCodePoint(ch, chars[i + 1])
+                        writeCodePoint(cp)
+                        i += 2
+                    } else {
+                        writeCodePoint(ch.code)
+                        i++
+                    }
+                }
+                ParserState.ESC -> {
+                    handleEscChar(ch)
+                    i++
+                }
+                ParserState.CSI -> {
+                    handleCsiChar(ch)
+                    i++
+                }
                 ParserState.OSC -> {
                     if (ch == '\u0007' || ch == '\u009C') {
+                        handleOscComplete(if (ch == '\u0007') "\u0007" else "\u001B\\")
                         state = ParserState.NORMAL
                     } else if (ch == '\u001B') {
                         state = ParserState.OSC_ESC
+                    } else if (oscBuffer.length < 256) {
+                        oscBuffer.append(ch)
                     }
+                    i++
                 }
                 ParserState.OSC_ESC -> {
-                    state = if (ch == '\\') ParserState.NORMAL else ParserState.OSC
+                    if (ch == '\\') {
+                        handleOscComplete("\u001B\\")
+                        state = ParserState.NORMAL
+                    } else if (ch != '\u001B') {
+                        state = ParserState.OSC
+                    }
+                    i++
                 }
                 ParserState.CHARSET -> {
                     state = ParserState.NORMAL
+                    i++
                 }
             }
+        }
+    }
+
+    private fun handleOscComplete(terminator: String) {
+        if (oscKind != ']') return
+        when (oscBuffer.toString()) {
+            "10;?" -> onResponse?.invoke("\u001B]10;rgb:e6e6/eded/f3f3$terminator".toByteArray(Charsets.UTF_8))
+            "11;?" -> onResponse?.invoke("\u001B]11;rgb:0d0d/1111/1717$terminator".toByteArray(Charsets.UTF_8))
         }
     }
 
@@ -422,7 +542,9 @@ class AnsiTerminalBuffer(
             '\n', '\u000B', '\u000C' -> {
                 pendingWrap = false
                 advanceLineFeed()
-                cursorCol = 0
+                if (lineFeedMode) {
+                    cursorCol = 0
+                }
             }
             '\b' -> {
                 pendingWrap = false
@@ -433,31 +555,113 @@ class AnsiTerminalBuffer(
                 val spaces = 8 - (cursorCol % 8)
                 val targetCol = (cursorCol + spaces).coerceAtMost(cols - 1)
                 while (cursorCol < targetCol) {
-                    writePrintable(' ')
+                    writeCodePoint(' '.code)
                 }
             }
-            '\u0007', '\u000E', '\u000F' -> Unit // Ignore bell & shift-in/shift-out
+            '\u0007', '\u000E', '\u000F', '\u007F' -> Unit // Ignore bell, shift-in/out, and DEL
             else -> {
                 if (ch >= ' ') {
-                    writePrintable(ch)
+                    writeCodePoint(ch.code)
                 }
             }
         }
     }
 
-    private fun isZeroWidthChar(ch: Char): Boolean {
-        val code = ch.code
-        if (code in 0x200B..0x200F || code in 0xFE00..0xFE0F || code == 0xFEFF) {
-            return true
+    private fun charDisplayWidth(codePoint: Int): Int {
+        if (codePoint < 0x20 || codePoint in 0x7F..0x9F) return 0
+        if (codePoint in 0x200B..0x200F ||
+            codePoint in 0xFE00..0xFE0F ||
+            codePoint == 0xFEFF ||
+            codePoint in 0xE0100..0xE01EF
+        ) {
+            return 0
         }
-        val type = Character.getType(ch).toByte()
-        return type == Character.NON_SPACING_MARK ||
+        val type = Character.getType(codePoint).toByte()
+        if (type == Character.NON_SPACING_MARK ||
             type == Character.ENCLOSING_MARK ||
             type == Character.FORMAT
+        ) {
+            return 0
+        }
+        if (codePoint in 0x1100..0x115F ||
+            codePoint in 0x231A..0x231B ||
+            codePoint in 0x23E9..0x23F3 ||
+            codePoint in 0x23F8..0x23FA ||
+            codePoint in 0x25FD..0x25FE ||
+            codePoint in 0x2614..0x2615 ||
+            codePoint in 0x2648..0x2653 ||
+            codePoint == 0x267F ||
+            codePoint == 0x2693 ||
+            codePoint == 0x26A1 ||
+            codePoint in 0x26AA..0x26AB ||
+            codePoint in 0x26BD..0x26BE ||
+            codePoint in 0x26C4..0x26C5 ||
+            codePoint == 0x26CE ||
+            codePoint == 0x26D4 ||
+            codePoint == 0x26EA ||
+            codePoint in 0x26F2..0x26F3 ||
+            codePoint == 0x26F5 ||
+            codePoint == 0x26FA ||
+            codePoint == 0x26FD ||
+            codePoint == 0x2705 ||
+            codePoint in 0x270A..0x270B ||
+            codePoint == 0x2728 ||
+            codePoint == 0x274C ||
+            codePoint == 0x274E ||
+            codePoint in 0x2753..0x2755 ||
+            codePoint == 0x2757 ||
+            codePoint in 0x2795..0x2797 ||
+            codePoint == 0x27B0 ||
+            codePoint == 0x27BF ||
+            codePoint in 0x2B1B..0x2B1C ||
+            codePoint == 0x2B50 ||
+            codePoint == 0x2B55 ||
+            codePoint in 0x2E80..0x303E ||
+            codePoint in 0x3041..0x33FF ||
+            codePoint in 0x3400..0x4DBF ||
+            codePoint in 0x4E00..0xA4CF ||
+            codePoint in 0xA960..0xA97F ||
+            codePoint in 0xAC00..0xD7A3 ||
+            codePoint in 0xF900..0xFAFF ||
+            codePoint in 0xFE10..0xFE19 ||
+            codePoint in 0xFE30..0xFE6F ||
+            codePoint in 0xFF01..0xFF60 ||
+            codePoint in 0xFFE0..0xFFE6 ||
+            codePoint in 0x1F000..0x1FAFF ||
+            codePoint in 0x20000..0x3FFFD
+        ) {
+            return 2
+        }
+        return 1
     }
 
-    private fun writePrintable(ch: Char) {
-        if (isZeroWidthChar(ch)) return
+    private fun clearWideCharOverlap(line: TerminalLine, col: Int) {
+        if (col !in 0 until line.chars.length) return
+        val existing = line.chars[col]
+        if (existing == WIDE_CHAR_PAD || Character.isLowSurrogate(existing)) {
+            line.chars.setCharAt(col, ' ')
+            if (col < line.styles.size) line.styles[col] = AnsiStyle()
+            if (col - 1 >= 0) {
+                line.chars.setCharAt(col - 1, ' ')
+                if (col - 1 < line.styles.size) line.styles[col - 1] = AnsiStyle()
+            }
+        } else if (Character.isHighSurrogate(existing) ||
+            (col + 1 < line.chars.length && line.chars[col + 1] == WIDE_CHAR_PAD)
+        ) {
+            line.chars.setCharAt(col, ' ')
+            if (col < line.styles.size) line.styles[col] = AnsiStyle()
+            if (col + 1 < line.chars.length) {
+                line.chars.setCharAt(col + 1, ' ')
+                if (col + 1 < line.styles.size) line.styles[col + 1] = AnsiStyle()
+            }
+        }
+    }
+
+    private fun writeCodePoint(codePoint: Int) {
+        val width = charDisplayWidth(codePoint)
+        if (width == 0) return
+
+        lastGraphicCodePoint = codePoint
 
         if (pendingWrap && autoWrapMode) {
             pendingWrap = false
@@ -465,44 +669,104 @@ class AnsiTerminalBuffer(
             cursorCol = 0
         }
 
+        if (width == 2 && autoWrapMode && cursorCol >= cols - 1) {
+            val prevLine = getOrCreateLine(cursorRow)
+            if (cols - 1 < prevLine.chars.length) {
+                prevLine.markDirty()
+                clearWideCharOverlap(prevLine, cols - 1)
+                prevLine.chars.setCharAt(cols - 1, ' ')
+                if (cols - 1 < prevLine.styles.size) {
+                    prevLine.styles[cols - 1] = AnsiStyle()
+                }
+            }
+            advanceLineFeed()
+            cursorCol = 0
+        }
+
         val line = getOrCreateLine(cursorRow)
         line.markDirty()
-        val writeCol = if (autoWrapMode) cursorCol.coerceAtMost(cols - 1) else cursorCol
+        val writeCol = if (autoWrapMode) {
+            if (width == 2) cursorCol.coerceAtMost((cols - 2).coerceAtLeast(0)) else cursorCol.coerceAtMost(cols - 1)
+        } else {
+            cursorCol
+        }
+
         while (line.chars.length < writeCol) {
             line.chars.append(' ')
             line.styles.add(AnsiStyle())
         }
-        if (writeCol < line.chars.length) {
-            line.chars.setCharAt(writeCol, ch)
-            line.styles[writeCol] = currentStyle
-        } else {
-            line.chars.append(ch)
-            line.styles.add(currentStyle)
+
+        clearWideCharOverlap(line, writeCol)
+        if (width == 2) {
+            clearWideCharOverlap(line, writeCol + 1)
         }
 
-        if (autoWrapMode && writeCol >= cols - 1) {
+        if (Character.isSupplementaryCodePoint(codePoint)) {
+            if (width == 2) {
+                val high = Character.highSurrogate(codePoint)
+                val low = Character.lowSurrogate(codePoint)
+                while (line.chars.length < writeCol + 2) {
+                    line.chars.append(' ')
+                    line.styles.add(AnsiStyle())
+                }
+                line.chars.setCharAt(writeCol, high)
+                line.styles[writeCol] = currentStyle
+                line.chars.setCharAt(writeCol + 1, low)
+                line.styles[writeCol + 1] = currentStyle
+            } else {
+                // Keep 1-column supplementary glyphs aligned to the 1-char-per-cell grid
+                val fallback = '\uFFFD'
+                if (writeCol < line.chars.length) {
+                    line.chars.setCharAt(writeCol, fallback)
+                    line.styles[writeCol] = currentStyle
+                } else {
+                    line.chars.append(fallback)
+                    line.styles.add(currentStyle)
+                }
+            }
+        } else {
+            val ch = codePoint.toChar()
+            if (writeCol < line.chars.length) {
+                line.chars.setCharAt(writeCol, ch)
+                line.styles[writeCol] = currentStyle
+            } else {
+                line.chars.append(ch)
+                line.styles.add(currentStyle)
+            }
+            if (width == 2) {
+                if (writeCol + 1 < line.chars.length) {
+                    line.chars.setCharAt(writeCol + 1, WIDE_CHAR_PAD)
+                    line.styles[writeCol + 1] = currentStyle
+                } else {
+                    line.chars.append(WIDE_CHAR_PAD)
+                    line.styles.add(currentStyle)
+                }
+            }
+        }
+
+        if (autoWrapMode && writeCol + width >= cols) {
             cursorCol = cols - 1
             pendingWrap = true
         } else {
-            cursorCol = writeCol + 1
+            cursorCol = writeCol + width
         }
     }
 
     private fun advanceLineFeed() {
         val hasCustomScrollRegion = scrollTop > 0 || scrollBottom < rows - 1
         val bottomRow = viewportTop + scrollBottom
-        if ((inAltScreen || hasCustomScrollRegion) && cursorRow == bottomRow) {
-            scrollRegionUp(1)
-        } else {
-            cursorRow++
-            if (inAltScreen && cursorRow >= viewportTop + rows) {
-                cursorRow = viewportTop + rows - 1
+        if (cursorRow == bottomRow) {
+            if (inAltScreen || hasCustomScrollRegion) {
                 scrollRegionUp(1)
             } else {
+                cursorRow++
                 getOrCreateLine(cursorRow)
                 updateViewportForCursor()
                 trimScrollbackIfNeeded()
             }
+        } else if (cursorRow < viewportTop + rows - 1) {
+            cursorRow++
+            getOrCreateLine(cursorRow)
         }
     }
 
@@ -511,7 +775,7 @@ class AnsiTerminalBuffer(
         val topRow = viewportTop + scrollTop
         if (cursorRow == topRow) {
             scrollRegionDown(1)
-        } else if (cursorRow > 0) {
+        } else if (cursorRow > viewportTop) {
             cursorRow--
         }
     }
@@ -544,8 +808,39 @@ class AnsiTerminalBuffer(
         }
     }
 
-    private fun enterAltScreen() {
-        if (inAltScreen) return
+    private fun saveCursorState() {
+        savedCursorRow = cursorRow - viewportTop
+        savedCursorCol = cursorCol
+        savedStyle = currentStyle
+        savedOriginMode = originMode
+        savedAutoWrapMode = autoWrapMode
+        savedPendingWrap = pendingWrap
+    }
+
+    private fun restoreCursorState() {
+        originMode = savedOriginMode
+        autoWrapMode = savedAutoWrapMode
+        currentStyle = savedStyle
+        cursorRow = (viewportTop + savedCursorRow).coerceIn(viewportTop, viewportTop + rows - 1)
+        getOrCreateLine(cursorRow)
+        cursorCol = savedCursorCol.coerceIn(0, cols - 1)
+        pendingWrap = savedPendingWrap
+    }
+
+    private fun enterAltScreen(saveCursor: Boolean = true, clearAlt: Boolean = true) {
+        if (inAltScreen) {
+            if (clearAlt) {
+                lines.clear()
+                lines.add(TerminalLine())
+                viewportTop = 0
+                scrollTop = 0
+                scrollBottom = rows - 1
+                cursorRow = 0
+                cursorCol = 0
+                pendingWrap = false
+            }
+            return
+        }
         inAltScreen = true
         mainScreenLines.clear()
         for (line in lines) {
@@ -556,20 +851,36 @@ class AnsiTerminalBuffer(
         mainViewportTop = viewportTop
         mainSavedCursorRow = savedCursorRow
         mainSavedCursorCol = savedCursorCol
+        mainSavedStyle = savedStyle
+        mainSavedOriginMode = savedOriginMode
+        mainSavedAutoWrapMode = savedAutoWrapMode
+        mainSavedPendingWrap = savedPendingWrap
         mainStyle = currentStyle
+        mainOriginMode = originMode
+        mainAutoWrapMode = autoWrapMode
         mainPendingWrap = pendingWrap
 
-        lines.clear()
-        lines.add(TerminalLine())
+        if (saveCursor) {
+            saveCursorState()
+        }
+
+        if (clearAlt) {
+            lines.clear()
+            lines.add(TerminalLine())
+            cursorRow = 0
+            cursorCol = 0
+            pendingWrap = false
+        } else {
+            cursorRow = (cursorRow - viewportTop).coerceIn(0, rows - 1)
+            cursorCol = cursorCol.coerceIn(0, cols - 1)
+        }
         viewportTop = 0
         scrollTop = 0
         scrollBottom = rows - 1
-        cursorRow = 0
-        cursorCol = 0
-        pendingWrap = false
+        originMode = false
     }
 
-    private fun exitAltScreen() {
+    private fun exitAltScreen(restoreCursor: Boolean = true) {
         if (!inAltScreen) return
         inAltScreen = false
         lines.clear()
@@ -584,13 +895,26 @@ class AnsiTerminalBuffer(
         viewportTop = mainViewportTop.coerceIn(0, (lines.size - 1).coerceAtLeast(0))
         scrollTop = 0
         scrollBottom = rows - 1
-        cursorRow = mainCursorRow.coerceAtLeast(0)
-        getOrCreateLine(cursorRow)
-        cursorCol = mainCursorCol.coerceAtLeast(0)
+        originMode = mainOriginMode
+        autoWrapMode = mainAutoWrapMode
         savedCursorRow = mainSavedCursorRow
         savedCursorCol = mainSavedCursorCol
-        currentStyle = mainStyle
-        pendingWrap = mainPendingWrap
+        savedStyle = mainSavedStyle
+        savedOriginMode = mainSavedOriginMode
+        savedAutoWrapMode = mainSavedAutoWrapMode
+        savedPendingWrap = mainSavedPendingWrap
+        if (restoreCursor) {
+            cursorRow = mainCursorRow.coerceAtLeast(0)
+            getOrCreateLine(cursorRow)
+            cursorCol = mainCursorCol.coerceIn(0, cols - 1)
+            currentStyle = mainStyle
+            pendingWrap = mainPendingWrap
+        } else {
+            cursorRow = (viewportTop + cursorRow).coerceAtLeast(0)
+            getOrCreateLine(cursorRow)
+            cursorCol = cursorCol.coerceIn(0, cols - 1)
+            pendingWrap = false
+        }
     }
 
     private fun handleEscChar(ch: Char) {
@@ -599,19 +923,18 @@ class AnsiTerminalBuffer(
                 csiParams.setLength(0)
                 state = ParserState.CSI
             }
-            ']', 'P', '_', '^', 'X' -> state = ParserState.OSC
+            ']', 'P', '_', '^', 'X' -> {
+                oscKind = ch
+                oscBuffer.setLength(0)
+                state = ParserState.OSC
+            }
             '(', ')', '*', '+' -> state = ParserState.CHARSET
             '7' -> {
-                savedCursorRow = cursorRow - viewportTop
-                savedCursorCol = cursorCol
+                saveCursorState()
                 state = ParserState.NORMAL
             }
             '8' -> {
-                cursorRow = (viewportTop + savedCursorRow).coerceAtLeast(0)
-                getOrCreateLine(cursorRow)
-                updateViewportForCursor()
-                cursorCol = savedCursorCol.coerceAtLeast(0)
-                pendingWrap = false
+                restoreCursorState()
                 state = ParserState.NORMAL
             }
             'D' -> {
@@ -640,6 +963,15 @@ class AnsiTerminalBuffer(
         }
     }
 
+    private fun parseCsiParam(paramStr: String, index: Int, default: Int): Int {
+        if (paramStr.isEmpty()) return default
+        val parts = paramStr.split(';')
+        val raw = parts.getOrNull(index) ?: return default
+        if (raw.isEmpty()) return default
+        val sub = raw.substringBefore(':')
+        return sub.toIntOrNull() ?: default
+    }
+
     private fun handleCsiChar(ch: Char) {
         if (ch == '\u001B') {
             // Interrupted CSI sequence: start new ESC sequence immediately
@@ -649,327 +981,589 @@ class AnsiTerminalBuffer(
         }
         if (ch.code in 0x40..0x7E) {
             val rawParams = csiParams.toString()
-            val isPrivate = rawParams.startsWith("?")
-            val cleanParams = rawParams.trimStart('?', '>', '!', ' ').trimEnd(' ', '$', '\'', '"')
+            val prefix: Char? = if (rawParams.isNotEmpty() && rawParams[0] in charArrayOf('<', '=', '>', '?')) {
+                rawParams[0]
+            } else {
+                null
+            }
+            var idx = if (prefix != null) 1 else 0
+            val bodyStart = idx
+            while (idx < rawParams.length && (rawParams[idx] in '0'..'9' || rawParams[idx] == ';' || rawParams[idx] == ':')) {
+                idx++
+            }
+            val paramStr = rawParams.substring(bodyStart, idx)
+            val interStart = idx
+            while (idx < rawParams.length && rawParams[idx].code in 0x20..0x2F) {
+                idx++
+            }
+            val intermediates = rawParams.substring(interStart, idx)
 
-            when (ch) {
-                'm' -> if (!isPrivate) handleSgr(cleanParams)
-                'A' -> {
-                    pendingWrap = false
-                    val count = (cleanParams.toIntOrNull() ?: 1).coerceAtLeast(1)
-                    cursorRow = (cursorRow - count).coerceAtLeast(0)
-                }
-                'B' -> {
-                    pendingWrap = false
-                    val count = (cleanParams.toIntOrNull() ?: 1).coerceAtLeast(1)
-                    val maxRow = if (inAltScreen) viewportTop + rows - 1 else Int.MAX_VALUE
-                    cursorRow = (cursorRow + count).coerceAtMost(maxRow)
-                    getOrCreateLine(cursorRow)
-                    updateViewportForCursor()
-                    trimScrollbackIfNeeded()
-                }
-                'C', 'a' -> {
-                    pendingWrap = false
-                    val count = (cleanParams.toIntOrNull() ?: 1).coerceAtLeast(1)
-                    cursorCol = (cursorCol + count).coerceAtMost(cols - 1)
-                }
-                'D' -> {
-                    pendingWrap = false
-                    val count = (cleanParams.toIntOrNull() ?: 1).coerceAtLeast(1)
-                    cursorCol = (cursorCol - count).coerceAtLeast(0)
-                }
-                'E' -> {
-                    pendingWrap = false
-                    val count = (cleanParams.toIntOrNull() ?: 1).coerceAtLeast(1)
-                    val maxRow = if (inAltScreen) viewportTop + rows - 1 else Int.MAX_VALUE
-                    cursorRow = (cursorRow + count).coerceAtMost(maxRow)
-                    getOrCreateLine(cursorRow)
-                    updateViewportForCursor()
-                    trimScrollbackIfNeeded()
-                    cursorCol = 0
-                }
-                'F' -> {
-                    pendingWrap = false
-                    val count = (cleanParams.toIntOrNull() ?: 1).coerceAtLeast(1)
-                    cursorRow = (cursorRow - count).coerceAtLeast(0)
-                    cursorCol = 0
-                }
-                'G', '`' -> {
-                    pendingWrap = false
-                    cursorCol = ((cleanParams.toIntOrNull() ?: 1).coerceAtLeast(1) - 1).coerceAtMost(cols - 1)
-                }
-                'd' -> {
-                    pendingWrap = false
-                    val relRow = (cleanParams.toIntOrNull() ?: 1).coerceAtLeast(1) - 1
-                    val targetRow = viewportTop + relRow
-                    getOrCreateLine(targetRow)
-                    cursorRow = targetRow
-                    updateViewportForCursor()
-                    trimScrollbackIfNeeded()
-                }
-                'H', 'f' -> {
-                    pendingWrap = false
-                    if (cleanParams.isEmpty() || cleanParams == ";") {
-                        cursorRow = viewportTop
-                        getOrCreateLine(cursorRow)
-                        cursorCol = 0
-                    } else {
-                        val parts = cleanParams.split(';')
-                        val relRow = (parts.getOrNull(0)?.toIntOrNull() ?: 1).coerceAtLeast(1) - 1
-                        val col = (parts.getOrNull(1)?.toIntOrNull() ?: 1).coerceAtLeast(1) - 1
-                        val targetRow = viewportTop + relRow
-                        getOrCreateLine(targetRow)
-                        cursorRow = targetRow
-                        cursorCol = col.coerceAtMost(cols - 1)
-                        updateViewportForCursor()
-                        trimScrollbackIfNeeded()
-                    }
-                }
-                'J' -> {
-                    pendingWrap = false
-                    when (cleanParams) {
-                        "2", "3" -> {
-                            lines.clear()
-                            lines.add(TerminalLine())
-                            viewportTop = 0
-                            cursorRow = 0
+            if (idx != rawParams.length) {
+                state = ParserState.NORMAL
+                return
+            }
+
+            when {
+                prefix == null && intermediates.isEmpty() -> {
+                    when (ch) {
+                        'm' -> handleSgr(paramStr)
+                        'A' -> {
+                            pendingWrap = false
+                            val count = parseCsiParam(paramStr, 0, 1).coerceAtLeast(1)
+                            val minRow = if (cursorRow >= viewportTop + scrollTop) viewportTop + scrollTop else viewportTop
+                            cursorRow = (cursorRow - count).coerceAtLeast(minRow)
+                        }
+                        'B', 'e' -> {
+                            pendingWrap = false
+                            val count = parseCsiParam(paramStr, 0, 1).coerceAtLeast(1)
+                            val maxRow = if (cursorRow <= viewportTop + scrollBottom) {
+                                viewportTop + scrollBottom
+                            } else {
+                                viewportTop + rows - 1
+                            }
+                            cursorRow = (cursorRow + count).coerceAtMost(maxRow)
+                            getOrCreateLine(cursorRow)
+                        }
+                        'C', 'a' -> {
+                            pendingWrap = false
+                            val count = parseCsiParam(paramStr, 0, 1).coerceAtLeast(1)
+                            cursorCol = (cursorCol + count).coerceAtMost(cols - 1)
+                        }
+                        'D' -> {
+                            pendingWrap = false
+                            val count = parseCsiParam(paramStr, 0, 1).coerceAtLeast(1)
+                            cursorCol = (cursorCol - count).coerceAtLeast(0)
+                        }
+                        'E' -> {
+                            pendingWrap = false
+                            val count = parseCsiParam(paramStr, 0, 1).coerceAtLeast(1)
+                            val maxRow = if (cursorRow <= viewportTop + scrollBottom) {
+                                viewportTop + scrollBottom
+                            } else {
+                                viewportTop + rows - 1
+                            }
+                            cursorRow = (cursorRow + count).coerceAtMost(maxRow)
+                            getOrCreateLine(cursorRow)
                             cursorCol = 0
                         }
-                        "1" -> {
-                            // Erase from start of screen (viewportTop) up to cursor inclusive
-                            for (r in viewportTop until cursorRow.coerceAtMost(lines.size)) {
-                                lines[r].chars.setLength(0)
-                                lines[r].styles.clear()
-                                lines[r].markDirty()
+                        'F' -> {
+                            pendingWrap = false
+                            val count = parseCsiParam(paramStr, 0, 1).coerceAtLeast(1)
+                            val minRow = if (cursorRow >= viewportTop + scrollTop) viewportTop + scrollTop else viewportTop
+                            cursorRow = (cursorRow - count).coerceAtLeast(minRow)
+                            cursorCol = 0
+                        }
+                        'G', '`' -> {
+                            pendingWrap = false
+                            cursorCol = (parseCsiParam(paramStr, 0, 1).coerceAtLeast(1) - 1).coerceIn(0, cols - 1)
+                        }
+                        'd' -> {
+                            pendingWrap = false
+                            val maxRelRow = if (originMode) (scrollBottom - scrollTop).coerceAtLeast(0) else rows - 1
+                            val relRow = (parseCsiParam(paramStr, 0, 1).coerceAtLeast(1) - 1).coerceIn(0, maxRelRow)
+                            val baseRow = viewportTop + if (originMode) scrollTop else 0
+                            cursorRow = baseRow + relRow
+                            getOrCreateLine(cursorRow)
+                        }
+                        'H', 'f' -> {
+                            pendingWrap = false
+                            val maxRelRow = if (originMode) (scrollBottom - scrollTop).coerceAtLeast(0) else rows - 1
+                            val baseRow = viewportTop + if (originMode) scrollTop else 0
+                            val relRow = (parseCsiParam(paramStr, 0, 1).coerceAtLeast(1) - 1).coerceIn(0, maxRelRow)
+                            val col = (parseCsiParam(paramStr, 1, 1).coerceAtLeast(1) - 1).coerceIn(0, cols - 1)
+                            cursorRow = baseRow + relRow
+                            getOrCreateLine(cursorRow)
+                            cursorCol = col
+                        }
+                        'I' -> {
+                            // CHT: Cursor Horizontal Tabulation
+                            pendingWrap = false
+                            val count = parseCsiParam(paramStr, 0, 1).coerceAtLeast(1)
+                            repeat(count) {
+                                val nextStop = ((cursorCol / 8) + 1) * 8
+                                cursorCol = nextStop.coerceAtMost(cols - 1)
                             }
-                            if (cursorRow < lines.size) {
-                                val line = lines[cursorRow]
-                                line.markDirty()
-                                val limit = (cursorCol + 1).coerceAtMost(line.chars.length)
-                                for (c in 0 until limit) {
-                                    line.chars.setCharAt(c, ' ')
-                                    if (c < line.styles.size) {
-                                        line.styles[c] = AnsiStyle(background = currentStyle.background)
+                        }
+                        'Z' -> {
+                            // CBT: Cursor Backward Tabulation
+                            pendingWrap = false
+                            val count = parseCsiParam(paramStr, 0, 1).coerceAtLeast(1)
+                            repeat(count) {
+                                if (cursorCol > 0) {
+                                    cursorCol = (((cursorCol - 1) / 8) * 8).coerceAtLeast(0)
+                                }
+                            }
+                        }
+                        'b' -> {
+                            // REP: Repeat preceding graphic character
+                            val cp = lastGraphicCodePoint
+                            if (cp != null) {
+                                val count = parseCsiParam(paramStr, 0, 1).coerceIn(1, cols * 2)
+                                repeat(count) {
+                                    writeCodePoint(cp)
+                                }
+                            }
+                        }
+                        'J' -> {
+                            pendingWrap = false
+                            when (parseCsiParam(paramStr, 0, 0)) {
+                                2 -> {
+                                    val bg = currentStyle.background
+                                    if (bg != Color.Unspecified) {
+                                        val bceStyle = AnsiStyle(background = bg)
+                                        for (r in viewportTop until viewportTop + rows) {
+                                            val line = getOrCreateLine(r)
+                                            line.markDirty()
+                                            line.chars.setLength(0)
+                                            line.styles.clear()
+                                            repeat(cols) {
+                                                line.chars.append(' ')
+                                                line.styles.add(bceStyle)
+                                            }
+                                        }
+                                        while (lines.size > viewportTop + rows) {
+                                            lines.removeAt(lines.size - 1)
+                                        }
+                                    } else if (inAltScreen) {
+                                        lines.clear()
+                                        lines.add(TerminalLine())
+                                    } else {
+                                        while (lines.size > viewportTop) {
+                                            lines.removeAt(lines.size - 1)
+                                        }
+                                        if (lines.size <= viewportTop) {
+                                            lines.add(TerminalLine())
+                                        }
+                                    }
+                                    // Per ECMA-48 / VT100 spec, ED 2 does NOT move cursorRow or cursorCol
+                                }
+                                3 -> {
+                                    // Erase scrollback buffer above viewportTop
+                                    if (!inAltScreen && viewportTop > 0) {
+                                        val toRemove = viewportTop.coerceAtMost(lines.size)
+                                        repeat(toRemove) {
+                                            lines.removeAt(0)
+                                        }
+                                        cursorRow = (cursorRow - toRemove).coerceAtLeast(0)
+                                        viewportTop = (viewportTop - toRemove).coerceAtLeast(0)
+                                        if (lines.isEmpty()) {
+                                            lines.add(TerminalLine())
+                                        }
+                                    }
+                                }
+                                1 -> {
+                                    // Erase from start of screen (viewportTop) up to cursor inclusive
+                                    val bg = currentStyle.background
+                                    val bceStyle = AnsiStyle(background = bg)
+                                    for (r in viewportTop until cursorRow.coerceAtMost(lines.size)) {
+                                        val rLine = lines[r]
+                                        rLine.markDirty()
+                                        rLine.chars.setLength(0)
+                                        rLine.styles.clear()
+                                        if (bg != Color.Unspecified) {
+                                            repeat(cols) {
+                                                rLine.chars.append(' ')
+                                                rLine.styles.add(bceStyle)
+                                            }
+                                        }
+                                    }
+                                    if (cursorRow < lines.size) {
+                                        val line = lines[cursorRow]
+                                        line.markDirty()
+                                        if (cursorCol + 1 < line.chars.length) {
+                                            clearWideCharOverlap(line, cursorCol + 1)
+                                        }
+                                        if (bg != Color.Unspecified) {
+                                            val limit = (cursorCol + 1).coerceAtMost(cols)
+                                            while (line.chars.length < limit) {
+                                                line.chars.append(' ')
+                                                line.styles.add(AnsiStyle())
+                                            }
+                                            for (c in 0 until limit) {
+                                                line.chars.setCharAt(c, ' ')
+                                                line.styles[c] = bceStyle
+                                            }
+                                        } else {
+                                            val limit = (cursorCol + 1).coerceAtMost(line.chars.length)
+                                            for (c in 0 until limit) {
+                                                line.chars.setCharAt(c, ' ')
+                                                if (c < line.styles.size) {
+                                                    line.styles[c] = bceStyle
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                else -> {
+                                    // 0 or empty: Erase from cursor to end of screen (preserving scrollback above cursorRow)
+                                    val bg = currentStyle.background
+                                    if (bg != Color.Unspecified) {
+                                        val line = getOrCreateLine(cursorRow)
+                                        line.markDirty()
+                                        val startCol = cursorCol.coerceIn(0, cols)
+                                        if (startCol < line.chars.length) {
+                                            clearWideCharOverlap(line, startCol)
+                                        }
+                                        while (line.chars.length < cols) {
+                                            line.chars.append(' ')
+                                            line.styles.add(AnsiStyle())
+                                        }
+                                        val bceStyle = AnsiStyle(background = bg)
+                                        for (c in startCol until cols) {
+                                            line.chars.setCharAt(c, ' ')
+                                            line.styles[c] = bceStyle
+                                        }
+                                        for (r in (cursorRow + 1) until (viewportTop + rows)) {
+                                            val rLine = getOrCreateLine(r)
+                                            rLine.markDirty()
+                                            rLine.chars.setLength(0)
+                                            rLine.styles.clear()
+                                            repeat(cols) {
+                                                rLine.chars.append(' ')
+                                                rLine.styles.add(bceStyle)
+                                            }
+                                        }
+                                        while (lines.size > viewportTop + rows) {
+                                            lines.removeAt(lines.size - 1)
+                                        }
+                                    } else if (cursorRow < lines.size) {
+                                        val line = lines[cursorRow]
+                                        line.markDirty()
+                                        if (cursorCol < line.chars.length) {
+                                            clearWideCharOverlap(line, cursorCol)
+                                            line.chars.setLength(cursorCol)
+                                            while (line.styles.size > cursorCol) {
+                                                line.styles.removeAt(line.styles.size - 1)
+                                            }
+                                        }
+                                        while (lines.size > cursorRow + 1) {
+                                            lines.removeAt(lines.size - 1)
+                                        }
                                     }
                                 }
                             }
                         }
-                        else -> {
-                            // "0" or empty: Erase from cursor to end of screen (preserving scrollback above cursorRow)
+                        'K' -> {
+                            pendingWrap = false
+                            val mode = parseCsiParam(paramStr, 0, 0)
+                            val bg = currentStyle.background
+                            if (cursorRow < lines.size || bg != Color.Unspecified) {
+                                val line = getOrCreateLine(cursorRow)
+                                line.markDirty()
+                                val bceStyle = AnsiStyle(background = bg)
+                                when (mode) {
+                                    0 -> {
+                                        if (cursorCol < line.chars.length) {
+                                            clearWideCharOverlap(line, cursorCol)
+                                        }
+                                        if (bg != Color.Unspecified) {
+                                            val startCol = cursorCol.coerceIn(0, cols)
+                                            while (line.chars.length < cols) {
+                                                line.chars.append(' ')
+                                                line.styles.add(AnsiStyle())
+                                            }
+                                            for (c in startCol until cols) {
+                                                line.chars.setCharAt(c, ' ')
+                                                line.styles[c] = bceStyle
+                                            }
+                                        } else if (cursorCol < line.chars.length) {
+                                            line.chars.setLength(cursorCol)
+                                            while (line.styles.size > cursorCol) {
+                                                line.styles.removeAt(line.styles.size - 1)
+                                            }
+                                        }
+                                    }
+                                    1 -> {
+                                        if (cursorCol + 1 < line.chars.length) {
+                                            clearWideCharOverlap(line, cursorCol + 1)
+                                        }
+                                        if (bg != Color.Unspecified) {
+                                            val limit = (cursorCol + 1).coerceAtMost(cols)
+                                            while (line.chars.length < limit) {
+                                                line.chars.append(' ')
+                                                line.styles.add(AnsiStyle())
+                                            }
+                                            for (col in 0 until limit) {
+                                                line.chars.setCharAt(col, ' ')
+                                                line.styles[col] = bceStyle
+                                            }
+                                        } else {
+                                            val limit = (cursorCol + 1).coerceAtMost(line.chars.length)
+                                            for (col in 0 until limit) {
+                                                line.chars.setCharAt(col, ' ')
+                                                if (col < line.styles.size) {
+                                                    line.styles[col] = bceStyle
+                                                }
+                                            }
+                                        }
+                                    }
+                                    2 -> {
+                                        line.chars.setLength(0)
+                                        line.styles.clear()
+                                        if (bg != Color.Unspecified) {
+                                            repeat(cols) {
+                                                line.chars.append(' ')
+                                                line.styles.add(bceStyle)
+                                            }
+                                        }
+                                        // Per VT100/ECMA-48 spec, EL 2 does NOT move cursorCol
+                                    }
+                                }
+                            }
+                        }
+                        '@' -> {
+                            // ICH: Insert blank characters at cursor
+                            pendingWrap = false
+                            val count = parseCsiParam(paramStr, 0, 1).coerceAtLeast(1)
+                            if (cursorRow < lines.size) {
+                                val line = lines[cursorRow]
+                                line.markDirty()
+                                clearWideCharOverlap(line, cursorCol)
+                                while (line.chars.length < cursorCol) {
+                                    line.chars.append(' ')
+                                    line.styles.add(AnsiStyle())
+                                }
+                                val blankStyle = AnsiStyle(background = currentStyle.background)
+                                repeat(count) {
+                                    line.chars.insert(cursorCol, ' ')
+                                    line.styles.add(cursorCol, blankStyle)
+                                }
+                                if (line.chars.length > cols) {
+                                    clearWideCharOverlap(line, cols)
+                                    line.chars.setLength(cols)
+                                    while (line.styles.size > cols) {
+                                        line.styles.removeAt(line.styles.size - 1)
+                                    }
+                                }
+                            }
+                        }
+                        'P' -> {
+                            // DCH: Delete characters at cursor
+                            pendingWrap = false
+                            val count = parseCsiParam(paramStr, 0, 1).coerceAtLeast(1)
                             if (cursorRow < lines.size) {
                                 val line = lines[cursorRow]
                                 line.markDirty()
                                 if (cursorCol < line.chars.length) {
-                                    line.chars.setLength(cursorCol)
-                                    while (line.styles.size > cursorCol) {
-                                        line.styles.removeAt(line.styles.size - 1)
+                                    val end = (cursorCol + count).coerceAtMost(line.chars.length)
+                                    clearWideCharOverlap(line, cursorCol)
+                                    if (end > cursorCol) {
+                                        clearWideCharOverlap(line, end - 1)
                                     }
-                                }
-                                while (lines.size > cursorRow + 1) {
-                                    lines.removeAt(lines.size - 1)
-                                }
-                            }
-                        }
-                    }
-                }
-                'K' -> {
-                    pendingWrap = false
-                    val mode = cleanParams.ifEmpty { "0" }
-                    if (cursorRow < lines.size) {
-                        val line = lines[cursorRow]
-                        line.markDirty()
-                        when (mode) {
-                            "0" -> {
-                                if (cursorCol < line.chars.length) {
-                                    line.chars.setLength(cursorCol)
-                                    while (line.styles.size > cursorCol) {
-                                        line.styles.removeAt(line.styles.size - 1)
+                                    line.chars.delete(cursorCol, end)
+                                    for (k in cursorCol until end) {
+                                        if (cursorCol < line.styles.size) {
+                                            line.styles.removeAt(cursorCol)
+                                        }
                                     }
                                 }
                             }
-                            "1" -> {
-                                val limit = (cursorCol + 1).coerceAtMost(line.chars.length)
-                                for (col in 0 until limit) {
-                                    line.chars.setCharAt(col, ' ')
-                                    if (col < line.styles.size) {
-                                        line.styles[col] = AnsiStyle(background = currentStyle.background)
+                        }
+                        'X' -> {
+                            // ECH: Erase characters in place without moving cursor
+                            pendingWrap = false
+                            val count = parseCsiParam(paramStr, 0, 1).coerceAtLeast(1)
+                            val line = getOrCreateLine(cursorRow)
+                            line.markDirty()
+                            val endCol = (cursorCol + count).coerceAtMost(cols)
+                            clearWideCharOverlap(line, cursorCol)
+                            if (endCol > cursorCol) {
+                                clearWideCharOverlap(line, endCol - 1)
+                            }
+                            while (line.chars.length < endCol) {
+                                line.chars.append(' ')
+                                line.styles.add(AnsiStyle())
+                            }
+                            val blankStyle = AnsiStyle(background = currentStyle.background)
+                            for (c in cursorCol until endCol) {
+                                line.chars.setCharAt(c, ' ')
+                                line.styles[c] = blankStyle
+                            }
+                        }
+                        'L' -> {
+                            // IL: Insert blank lines at cursor row inside scroll region
+                            pendingWrap = false
+                            val regionTop = viewportTop + scrollTop
+                            val regionBottom = viewportTop + scrollBottom
+                            if (cursorRow in regionTop..regionBottom) {
+                                val count = parseCsiParam(paramStr, 0, 1).coerceAtLeast(1)
+                                getOrCreateLine(regionBottom)
+                                repeat(count.coerceAtMost(regionBottom - cursorRow + 1)) {
+                                    if (regionBottom < lines.size) {
+                                        lines.removeAt(regionBottom)
                                     }
+                                    lines.add(cursorRow.coerceAtMost(lines.size), TerminalLine())
+                                }
+                                cursorCol = 0
+                            }
+                        }
+                        'M' -> {
+                            // DL: Delete lines at cursor row inside scroll region
+                            pendingWrap = false
+                            val regionTop = viewportTop + scrollTop
+                            val regionBottom = viewportTop + scrollBottom
+                            if (cursorRow in regionTop..regionBottom) {
+                                val count = parseCsiParam(paramStr, 0, 1).coerceAtLeast(1)
+                                getOrCreateLine(regionBottom)
+                                repeat(count.coerceAtMost(regionBottom - cursorRow + 1)) {
+                                    if (cursorRow < lines.size) {
+                                        lines.removeAt(cursorRow)
+                                    }
+                                    lines.add(regionBottom.coerceAtMost(lines.size), TerminalLine())
+                                }
+                                cursorCol = 0
+                            }
+                        }
+                        'S' -> {
+                            // SU: Scroll up
+                            pendingWrap = false
+                            val count = parseCsiParam(paramStr, 0, 1).coerceAtLeast(1)
+                            scrollRegionUp(count)
+                        }
+                        'T' -> {
+                            // SD: Scroll down
+                            pendingWrap = false
+                            val count = parseCsiParam(paramStr, 0, 1).coerceAtLeast(1)
+                            scrollRegionDown(count)
+                        }
+                        'r' -> {
+                            // DECSTBM: Set top and bottom margins
+                            pendingWrap = false
+                            if (paramStr.isEmpty()) {
+                                scrollTop = 0
+                                scrollBottom = rows - 1
+                                cursorRow = viewportTop + if (originMode) scrollTop else 0
+                                getOrCreateLine(cursorRow)
+                                cursorCol = 0
+                            } else {
+                                val top = (parseCsiParam(paramStr, 0, 1).coerceAtLeast(1) - 1).coerceIn(0, rows - 1)
+                                val bottom = (parseCsiParam(paramStr, 1, rows).coerceAtLeast(1) - 1).coerceIn(0, rows - 1)
+                                if (top < bottom) {
+                                    scrollTop = top
+                                    scrollBottom = bottom
+                                    cursorRow = viewportTop + if (originMode) scrollTop else 0
+                                    getOrCreateLine(cursorRow)
+                                    cursorCol = 0
                                 }
                             }
-                            "2" -> {
-                                line.chars.setLength(0)
-                                line.styles.clear()
-                                // Per VT100/ECMA-48 spec, EL 2 does NOT move cursorCol
+                        }
+                        's' -> {
+                            saveCursorState()
+                        }
+                        'u' -> {
+                            restoreCursorState()
+                        }
+                        'h', 'l' -> {
+                            val enabled = (ch == 'h')
+                            for (mode in paramStr.split(';')) {
+                                if (mode == "20") {
+                                    lineFeedMode = enabled
+                                }
+                            }
+                        }
+                        'n' -> {
+                            // DSR: Device Status Report
+                            when (paramStr) {
+                                "5" -> onResponse?.invoke("\u001B[0n".toByteArray(Charsets.UTF_8))
+                                "6" -> {
+                                    val base = if (originMode) viewportTop + scrollTop else viewportTop
+                                    val reportRow = (cursorRow - base + 1).coerceIn(1, rows)
+                                    val reportCol = (cursorCol + 1).coerceIn(1, cols)
+                                    onResponse?.invoke("\u001B[${reportRow};${reportCol}R".toByteArray(Charsets.UTF_8))
+                                }
+                            }
+                        }
+                        'c' -> {
+                            // DA1: Primary Device Attributes
+                            if (paramStr.isEmpty() || paramStr == "0") {
+                                onResponse?.invoke("\u001B[?1;2c".toByteArray(Charsets.UTF_8))
+                            }
+                        }
+                        't' -> {
+                            // XTWINOPS: Report window size in characters (18t)
+                            if (paramStr == "18") {
+                                onResponse?.invoke("\u001B[8;${rows};${cols}t".toByteArray(Charsets.UTF_8))
                             }
                         }
                     }
                 }
-                '@' -> {
-                    // ICH: Insert blank characters at cursor
-                    pendingWrap = false
-                    val count = (cleanParams.toIntOrNull() ?: 1).coerceAtLeast(1)
-                    if (cursorRow < lines.size) {
-                        val line = lines[cursorRow]
-                        line.markDirty()
-                        while (line.chars.length < cursorCol) {
-                            line.chars.append(' ')
-                            line.styles.add(AnsiStyle())
-                        }
-                        val blankStyle = AnsiStyle(background = currentStyle.background)
-                        repeat(count) {
-                            line.chars.insert(cursorCol, ' ')
-                            line.styles.add(cursorCol, blankStyle)
-                        }
-                        if (line.chars.length > cols) {
-                            line.chars.setLength(cols)
-                            while (line.styles.size > cols) {
-                                line.styles.removeAt(line.styles.size - 1)
-                            }
-                        }
-                    }
-                }
-                'P' -> {
-                    // DCH: Delete characters at cursor
-                    pendingWrap = false
-                    val count = (cleanParams.toIntOrNull() ?: 1).coerceAtLeast(1)
-                    if (cursorRow < lines.size) {
-                        val line = lines[cursorRow]
-                        line.markDirty()
-                        if (cursorCol < line.chars.length) {
-                            val end = (cursorCol + count).coerceAtMost(line.chars.length)
-                            line.chars.delete(cursorCol, end)
-                            for (k in cursorCol until end) {
-                                if (cursorCol < line.styles.size) {
-                                    line.styles.removeAt(cursorCol)
+                prefix == '?' && intermediates.isEmpty() -> {
+                    when (ch) {
+                        'h', 'l' -> {
+                            val enabled = (ch == 'h')
+                            for (mode in paramStr.split(';')) {
+                                when (mode) {
+                                    "1" -> applicationCursorKeys = enabled
+                                    "6" -> {
+                                        originMode = enabled
+                                        pendingWrap = false
+                                        cursorRow = viewportTop + if (originMode) scrollTop else 0
+                                        getOrCreateLine(cursorRow)
+                                        cursorCol = 0
+                                    }
+                                    "7" -> autoWrapMode = enabled
+                                    "25" -> cursorVisible = enabled
+                                    "47" -> {
+                                        if (enabled) enterAltScreen(saveCursor = false, clearAlt = false)
+                                        else exitAltScreen(restoreCursor = false)
+                                    }
+                                    "1047" -> {
+                                        if (enabled) enterAltScreen(saveCursor = false, clearAlt = true)
+                                        else exitAltScreen(restoreCursor = false)
+                                    }
+                                    "1048" -> {
+                                        if (enabled) saveCursorState() else restoreCursorState()
+                                    }
+                                    "1049" -> {
+                                        if (enabled) enterAltScreen(saveCursor = true, clearAlt = true)
+                                        else exitAltScreen(restoreCursor = true)
+                                    }
+                                    "2004" -> bracketedPasteMode = enabled
+                                    "2026" -> synchronizedOutput = enabled
                                 }
                             }
                         }
                     }
                 }
-                'X' -> {
-                    // ECH: Erase characters in place without moving cursor
+                prefix == '?' && intermediates == "$" && ch == 'p' -> {
+                    // DECRQM: Request DEC Private Mode
+                    val mode = parseCsiParam(paramStr, 0, 0)
+                    val status = when (mode) {
+                        1 -> if (applicationCursorKeys) 1 else 2
+                        6 -> if (originMode) 1 else 2
+                        7 -> if (autoWrapMode) 1 else 2
+                        25 -> if (cursorVisible) 1 else 2
+                        47, 1047, 1049 -> if (inAltScreen) 1 else 2
+                        2004 -> if (bracketedPasteMode) 1 else 2
+                        2026 -> if (synchronizedOutput) 1 else 2
+                        else -> 0
+                    }
+                    onResponse?.invoke("\u001B[?${mode};${status}\$y".toByteArray(Charsets.UTF_8))
+                }
+                prefix == '>' && intermediates.isEmpty() && ch == 'c' -> {
+                    // DA2: Secondary Device Attributes
+                    if (paramStr.isEmpty() || paramStr == "0") {
+                        onResponse?.invoke("\u001B[>0;10;1c".toByteArray(Charsets.UTF_8))
+                    }
+                }
+                prefix == null && intermediates == "!" && ch == 'p' -> {
+                    // DECSTR: Soft Terminal Reset
+                    cursorVisible = true
+                    originMode = false
+                    autoWrapMode = true
                     pendingWrap = false
-                    val count = (cleanParams.toIntOrNull() ?: 1).coerceAtLeast(1)
-                    val line = getOrCreateLine(cursorRow)
-                    line.markDirty()
-                    val endCol = (cursorCol + count).coerceAtMost(cols)
-                    while (line.chars.length < endCol) {
-                        line.chars.append(' ')
-                        line.styles.add(AnsiStyle())
-                    }
-                    val blankStyle = AnsiStyle(background = currentStyle.background)
-                    for (c in cursorCol until endCol) {
-                        line.chars.setCharAt(c, ' ')
-                        line.styles[c] = blankStyle
-                    }
-                }
-                'L' -> {
-                    // IL: Insert blank lines at cursor row
-                    pendingWrap = false
-                    val count = (cleanParams.toIntOrNull() ?: 1).coerceAtLeast(1)
-                    val bottom = (viewportTop + scrollBottom).coerceAtLeast(cursorRow)
-                    getOrCreateLine(bottom)
-                    repeat(count.coerceAtMost(bottom - cursorRow + 1)) {
-                        if (bottom < lines.size) {
-                            lines.removeAt(bottom)
-                        }
-                        lines.add(cursorRow.coerceAtMost(lines.size), TerminalLine())
-                    }
-                }
-                'M' -> {
-                    // DL: Delete lines at cursor row
-                    pendingWrap = false
-                    val count = (cleanParams.toIntOrNull() ?: 1).coerceAtLeast(1)
-                    val bottom = (viewportTop + scrollBottom).coerceAtLeast(cursorRow)
-                    getOrCreateLine(bottom)
-                    repeat(count.coerceAtMost(bottom - cursorRow + 1)) {
-                        if (cursorRow < lines.size) {
-                            lines.removeAt(cursorRow)
-                        }
-                        lines.add(bottom.coerceAtMost(lines.size), TerminalLine())
-                    }
-                }
-                'S' -> {
-                    // SU: Scroll up
-                    pendingWrap = false
-                    val count = (cleanParams.toIntOrNull() ?: 1).coerceAtLeast(1)
-                    scrollRegionUp(count)
-                }
-                'T' -> {
-                    // SD: Scroll down
-                    pendingWrap = false
-                    val count = (cleanParams.toIntOrNull() ?: 1).coerceAtLeast(1)
-                    scrollRegionDown(count)
-                }
-                'r' -> {
-                    // DECSTBM: Set top and bottom margins
-                    pendingWrap = false
-                    if (!isPrivate) {
-                        if (cleanParams.isEmpty()) {
-                            scrollTop = 0
-                            scrollBottom = rows - 1
-                        } else {
-                            val parts = cleanParams.split(';')
-                            val top = ((parts.getOrNull(0)?.toIntOrNull() ?: 1).coerceAtLeast(1) - 1).coerceIn(0, rows - 1)
-                            val bottom = ((parts.getOrNull(1)?.toIntOrNull() ?: rows).coerceAtLeast(1) - 1).coerceIn(top, rows - 1)
-                            scrollTop = top
-                            scrollBottom = bottom
-                        }
-                        cursorRow = viewportTop
-                        getOrCreateLine(cursorRow)
-                        cursorCol = 0
-                    }
-                }
-                's' -> {
-                    if (!isPrivate) {
-                        savedCursorRow = cursorRow - viewportTop
-                        savedCursorCol = cursorCol
-                    }
-                }
-                'u' -> {
-                    if (!isPrivate) {
-                        cursorRow = (viewportTop + savedCursorRow).coerceAtLeast(0)
-                        getOrCreateLine(cursorRow)
-                        updateViewportForCursor()
-                        cursorCol = savedCursorCol.coerceAtLeast(0)
-                        pendingWrap = false
-                    }
-                }
-                'h', 'l' -> {
-                    val enabled = (ch == 'h')
-                    if (isPrivate) {
-                        val modes = cleanParams.split(';')
-                        for (mode in modes) {
-                            when (mode) {
-                                "1" -> applicationCursorKeys = enabled
-                                "7" -> autoWrapMode = enabled
-                                "25" -> cursorVisible = enabled
-                                "47", "1047", "1049" -> {
-                                    if (enabled) enterAltScreen() else exitAltScreen()
-                                }
-                                "2026" -> synchronizedOutput = enabled
-                            }
-                        }
-                    }
-                }
-                'n' -> {
-                    // DSR: Device Status Report
-                    if (!isPrivate) {
-                        when (cleanParams) {
-                            "5" -> onResponse?.invoke("\u001B[0n".toByteArray(Charsets.UTF_8))
-                            "6" -> {
-                                val reportRow = (cursorRow - viewportTop + 1).coerceIn(1, rows)
-                                val reportCol = (cursorCol + 1).coerceIn(1, cols)
-                                onResponse?.invoke("\u001B[${reportRow};${reportCol}R".toByteArray(Charsets.UTF_8))
-                            }
-                        }
-                    }
-                }
-                'c' -> {
-                    // DA1: Primary Device Attributes
-                    if (!isPrivate && !rawParams.startsWith(">") && (cleanParams.isEmpty() || cleanParams == "0")) {
-                        onResponse?.invoke("\u001B[?1;2c".toByteArray(Charsets.UTF_8))
-                    }
+                    applicationCursorKeys = false
+                    lineFeedMode = false
+                    bracketedPasteMode = false
+                    scrollTop = 0
+                    scrollBottom = rows - 1
+                    currentStyle = AnsiStyle()
+                    savedCursorRow = 0
+                    savedCursorCol = 0
+                    savedStyle = AnsiStyle()
+                    savedOriginMode = false
+                    savedAutoWrapMode = true
+                    savedPendingWrap = false
                 }
             }
             state = ParserState.NORMAL
@@ -988,7 +1582,67 @@ class AnsiTerminalBuffer(
         val tokens = params.split(';')
         var i = 0
         while (i < tokens.size) {
-            val code = tokens[i].toIntOrNull() ?: 0
+            val token = tokens[i]
+            if (token.isEmpty()) {
+                currentStyle = AnsiStyle()
+                i++
+                continue
+            }
+            if (token.contains(':')) {
+                val sub = token.split(':')
+                when (sub[0].toIntOrNull()) {
+                    4 -> {
+                        val uMode = sub.getOrNull(1)?.toIntOrNull() ?: 1
+                        currentStyle = currentStyle.copy(underline = uMode != 0)
+                    }
+                    38 -> {
+                        when (sub.getOrNull(1)) {
+                            "5" -> {
+                                val colorIdx = sub.getOrNull(2)?.toIntOrNull()
+                                if (colorIdx != null) {
+                                    currentStyle = currentStyle.copy(color = parse256Color(colorIdx))
+                                }
+                            }
+                            "2" -> {
+                                val rgbStart = if (sub.size >= 6) 3 else 2
+                                if (sub.size >= rgbStart + 3) {
+                                    val r = (sub[rgbStart].toIntOrNull() ?: 0).coerceIn(0, 255)
+                                    val g = (sub[rgbStart + 1].toIntOrNull() ?: 0).coerceIn(0, 255)
+                                    val b = (sub[rgbStart + 2].toIntOrNull() ?: 0).coerceIn(0, 255)
+                                    currentStyle = currentStyle.copy(color = Color(r, g, b))
+                                }
+                            }
+                        }
+                    }
+                    48 -> {
+                        when (sub.getOrNull(1)) {
+                            "5" -> {
+                                val colorIdx = sub.getOrNull(2)?.toIntOrNull()
+                                if (colorIdx != null) {
+                                    currentStyle = currentStyle.copy(background = parse256Color(colorIdx))
+                                }
+                            }
+                            "2" -> {
+                                val rgbStart = if (sub.size >= 6) 3 else 2
+                                if (sub.size >= rgbStart + 3) {
+                                    val r = (sub[rgbStart].toIntOrNull() ?: 0).coerceIn(0, 255)
+                                    val g = (sub[rgbStart + 1].toIntOrNull() ?: 0).coerceIn(0, 255)
+                                    val b = (sub[rgbStart + 2].toIntOrNull() ?: 0).coerceIn(0, 255)
+                                    currentStyle = currentStyle.copy(background = Color(r, g, b))
+                                }
+                            }
+                        }
+                    }
+                    // 58:... underline color subparams are intentionally ignored without resetting style
+                }
+                i++
+                continue
+            }
+            val code = token.toIntOrNull()
+            if (code == null) {
+                i++
+                continue
+            }
             when (code) {
                 0 -> currentStyle = AnsiStyle()
                 1 -> currentStyle = currentStyle.copy(bold = true)
@@ -1071,6 +1725,14 @@ class AnsiTerminalBuffer(
                         val g = (tokens[i + 3].toIntOrNull() ?: 0).coerceIn(0, 255)
                         val b = (tokens[i + 4].toIntOrNull() ?: 0).coerceIn(0, 255)
                         currentStyle = currentStyle.copy(background = Color(r, g, b))
+                        i += 4
+                    }
+                }
+                58 -> {
+                    val mode = tokens.getOrNull(i + 1)
+                    if (mode == "5" && i + 2 < tokens.size) {
+                        i += 2
+                    } else if (mode == "2" && i + 4 < tokens.size) {
                         i += 4
                     }
                 }
@@ -1237,13 +1899,15 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    private fun publishTerminalSnapshot(lines: List<AnnotatedString> = terminalBuffer.snapshot()) {
+    private fun publishTerminalSnapshot(snap: TerminalSnapshot = terminalBuffer.captureSnapshot()) {
         _uiState.update {
             it.copy(
-                terminalLines = lines,
-                cursorRow = terminalBuffer.currentCursorRow,
-                cursorCol = terminalBuffer.currentCursorCol,
-                cursorVisible = terminalBuffer.isCursorVisible
+                terminalLines = snap.lines,
+                cursorRow = snap.cursorRow,
+                cursorCol = snap.cursorCol,
+                cursorVisible = snap.cursorVisible,
+                viewportTop = snap.viewportTop,
+                isInAltScreen = snap.isInAltScreen
             )
         }
     }
@@ -1257,8 +1921,8 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
         streamCollectJob?.cancel()
         streamCollectJob = viewModelScope.launch(Dispatchers.Default) {
             service.sshClient.incomingBytes.collect { bytes ->
-                val updatedLines = terminalBuffer.appendBytes(bytes)
-                if (terminalBuffer.isSynchronizedOutput) {
+                val inSync = terminalBuffer.processBytes(bytes)
+                if (inSync) {
                     if (syncFlushJob?.isActive != true) {
                         syncFlushJob = viewModelScope.launch(Dispatchers.Default) {
                             delay(50)
@@ -1267,7 +1931,7 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                     }
                 } else {
                     syncFlushJob?.cancel()
-                    publishTerminalSnapshot(updatedLines)
+                    publishTerminalSnapshot()
                 }
             }
         }
@@ -1280,13 +1944,16 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
         }
 
         if (service.sshClient.isConnected.value) {
+            val snap = terminalBuffer.captureSnapshot()
             _uiState.update {
                 it.copy(
                     connectionStatus = ConnectionStatus.CONNECTED,
-                    terminalLines = terminalBuffer.snapshot(),
-                    cursorRow = terminalBuffer.currentCursorRow,
-                    cursorCol = terminalBuffer.currentCursorCol,
-                    cursorVisible = terminalBuffer.isCursorVisible
+                    terminalLines = snap.lines,
+                    cursorRow = snap.cursorRow,
+                    cursorCol = snap.cursorCol,
+                    cursorVisible = snap.cursorVisible,
+                    viewportTop = snap.viewportTop,
+                    isInAltScreen = snap.isInAltScreen
                 )
             }
         }
@@ -1554,6 +2221,7 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
             updatedProfiles.add(profile)
         }
 
+        syncFlushJob?.cancel()
         _uiState.update {
             it.copy(
                 profiles = updatedProfiles,
@@ -1567,7 +2235,9 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                 terminalLines = terminalBuffer.clear(),
                 cursorRow = terminalBuffer.currentCursorRow,
                 cursorCol = terminalBuffer.currentCursorCol,
-                cursorVisible = terminalBuffer.isCursorVisible
+                cursorVisible = terminalBuffer.isCursorVisible,
+                viewportTop = terminalBuffer.currentViewportTop,
+                isInAltScreen = terminalBuffer.isInAltScreen
             )
         }
 
@@ -1619,6 +2289,7 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun onDisconnected(reason: String?) {
+        syncFlushJob?.cancel()
         _uiState.update {
             it.copy(
                 connectionStatus = ConnectionStatus.DISCONNECTED,
@@ -1634,11 +2305,17 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
         val safeCols = cols.coerceIn(20, 500)
         val safeRows = rows.coerceIn(5, 200)
         terminalBuffer.resize(safeCols, safeRows)
+        val snap = terminalBuffer.captureSnapshot()
         val current = _uiState.value
-        if (current.ptyCols == safeCols &&
-            current.ptyRows == safeRows &&
-            current.ptyWidthPx == widthPx &&
-            current.ptyHeightPx == heightPx
+        val geometryChanged = current.ptyCols != safeCols ||
+            current.ptyRows != safeRows ||
+            current.ptyWidthPx != widthPx ||
+            current.ptyHeightPx != heightPx
+        if (!geometryChanged &&
+            current.viewportTop == snap.viewportTop &&
+            current.cursorRow == snap.cursorRow &&
+            current.cursorCol == snap.cursorCol &&
+            current.terminalLines.size == snap.lines.size
         ) {
             return
         }
@@ -1647,10 +2324,18 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                 ptyCols = safeCols,
                 ptyRows = safeRows,
                 ptyWidthPx = widthPx,
-                ptyHeightPx = heightPx
+                ptyHeightPx = heightPx,
+                terminalLines = snap.lines,
+                cursorRow = snap.cursorRow,
+                cursorCol = snap.cursorCol,
+                cursorVisible = snap.cursorVisible,
+                viewportTop = snap.viewportTop,
+                isInAltScreen = snap.isInAltScreen
             )
         }
-        boundService?.sshClient?.resizePty(safeCols, safeRows, widthPx, heightPx)
+        if (geometryChanged) {
+            boundService?.sshClient?.resizePty(safeCols, safeRows, widthPx, heightPx)
+        }
     }
 
     fun updateFontSize(newSizeSp: Float) {
@@ -1722,7 +2407,12 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
     fun onPasteText(text: String) {
         if (text.isEmpty()) return
         val normalized = text.replace("\r\n", "\r").replace("\n", "\r")
-        sendRawBytes(normalized.toByteArray(Charsets.UTF_8))
+        val payload = if (terminalBuffer.isBracketedPaste) {
+            "\u001B[200~${normalized.replace("\u001B[201~", "")}\u001B[201~"
+        } else {
+            normalized
+        }
+        sendRawBytes(payload.toByteArray(Charsets.UTF_8))
     }
 
     private fun getNextProfileId(): Int {

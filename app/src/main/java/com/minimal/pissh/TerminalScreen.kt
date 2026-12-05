@@ -17,7 +17,6 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -130,7 +129,7 @@ fun TerminalScreen(
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusRequester = remember { FocusRequester() }
     val listState = rememberLazyListState()
-    val textMeasurer = rememberTextMeasurer()
+    val textMeasurer = rememberTextMeasurer(cacheSize = 256)
 
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
     var selection by remember { mutableStateOf<TerminalSelection?>(null) }
@@ -186,29 +185,31 @@ fun TerminalScreen(
     }
     val charWidthPx = cellMetrics.first
     val charHeightPx = cellMetrics.second
-    val charHeightDp = with(density) { ceil(charHeightPx).toDp() }
+    val rowHeightPx = ceil(charHeightPx)
+    val charHeightDp = with(density) { rowHeightPx.toDp() }
 
     var hasReportedInitialGeometry by remember { mutableStateOf(false) }
 
     // Dynamically measure monospace cell dimensions and notify SSH PTY (SIGWINCH)
-    LaunchedEffect(viewportSize, charWidthPx, charHeightPx) {
+    LaunchedEffect(viewportSize, charWidthPx, rowHeightPx) {
         if (viewportSize.width > 0 && viewportSize.height > 0) {
             if (hasReportedInitialGeometry) {
                 // Debounce rapid resize events during soft keyboard (IME) animations
                 delay(100)
             }
             val cols = (viewportSize.width / charWidthPx).toInt().coerceAtLeast(20)
-            val rows = (viewportSize.height / charHeightPx).toInt().coerceAtLeast(5)
+            val rows = (viewportSize.height / rowHeightPx).toInt().coerceAtLeast(5)
             hasReportedInitialGeometry = true
             onTerminalGeometryChanged(cols, rows, viewportSize.width, viewportSize.height)
         }
     }
 
-    // Keep the active terminal viewport anchored without jumping when TUI tools move the cursor.
+    // Keep the active terminal viewport anchored to the buffer's viewportTop (or row 0 in alt screen).
     // Auto-scroll is paused while a text selection is active so incoming output does not yank the viewport.
     LaunchedEffect(
+        uiState.isInAltScreen,
+        uiState.viewportTop,
         uiState.terminalLines.size,
-        uiState.terminalLines.lastOrNull(),
         uiState.cursorRow,
         viewportSize.height,
         selection == null
@@ -216,15 +217,11 @@ fun TerminalScreen(
         if (selection != null) return@LaunchedEffect
         if (uiState.terminalLines.isNotEmpty()) {
             val lastIdx = uiState.terminalLines.lastIndex
-            val activeViewportStart = (uiState.terminalLines.size - uiState.ptyRows).coerceAtLeast(0)
-            val targetIndex = uiState.cursorRow.coerceIn(0, lastIdx)
-            if (targetIndex >= activeViewportStart) {
-                listState.scrollToItem(lastIdx)
+            if (uiState.isInAltScreen) {
+                listState.scrollToItem(0)
             } else {
-                val visible = listState.layoutInfo.visibleItemsInfo.map { it.index }
-                if (visible.isNotEmpty() && targetIndex !in visible) {
-                    listState.scrollToItem(targetIndex)
-                }
+                val targetTop = uiState.viewportTop.coerceIn(0, lastIdx)
+                listState.scrollToItem(targetTop)
             }
         }
     }
@@ -510,8 +507,8 @@ fun TerminalScreen(
         ) {
             LazyColumn(
                 state = listState,
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 2.dp)
+                userScrollEnabled = !uiState.isInAltScreen,
+                modifier = Modifier.fillMaxSize()
             ) {
                 itemsIndexed(uiState.terminalLines) { index, line ->
                     val isCursorLine = (index == uiState.cursorRow) && uiState.cursorVisible && cursorBlinkVisible
@@ -619,11 +616,15 @@ fun TerminalScreen(
                         onSendRawBytes(byteArrayOf(0x7F))
                     } else {
                         val added = currentText.replace("\u200B", "")
-                        for (ch in added) {
-                            if (ch == '\n' || ch == '\r') {
-                                onSendRawBytes(byteArrayOf(0x0D))
-                            } else {
-                                onCharacterTyped(ch)
+                        if (added.length > 1 && !uiState.ctrlLatched) {
+                            onSendRawBytes(added.replace('\n', '\r').toByteArray(Charsets.UTF_8))
+                        } else {
+                            for (ch in added) {
+                                if (ch == '\n' || ch == '\r') {
+                                    onSendRawBytes(byteArrayOf(0x0D))
+                                } else {
+                                    onCharacterTyped(ch)
+                                }
                             }
                         }
                     }
@@ -901,7 +902,7 @@ fun buildLineWithCursor(
 
     if (safeCol < text.length) {
         val charAtCursor = text[safeCol]
-        if (charAtCursor == ' ') {
+        if (charAtCursor == ' ' || charAtCursor == WIDE_CHAR_PAD) {
             val prefix = if (safeCol > 0) line.subSequence(0, safeCol) else AnnotatedString("")
             val suffix = if (safeCol + 1 < text.length) line.subSequence(safeCol + 1, text.length) else AnnotatedString("")
             val blockBuilder = AnnotatedString.Builder()
@@ -994,6 +995,10 @@ private fun TerminalLineRow(
                 if (x >= size.width) break
 
                 val ch = text[col]
+                if (ch == WIDE_CHAR_PAD) {
+                    col++
+                    continue
+                }
                 val code = ch.code
                 if (code in 0x2500..0x259F) {
                     val fgColor = resolveFgColorAt(line, col, textStyle.color)

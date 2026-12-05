@@ -72,6 +72,7 @@ data class TerminalSelection(
 
             if (colStart < colEnd && colStart < text.length) {
                 val segment = text.substring(colStart, colEnd.coerceAtMost(text.length))
+                    .replace(WIDE_CHAR_PAD.toString(), "")
                 if (r < tRow) {
                     sb.append(segment.trimEnd(' '))
                 } else {
