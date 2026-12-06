@@ -11,13 +11,26 @@ import android.os.Bundle
 import android.os.IBinder
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Warning
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
@@ -25,11 +38,16 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 // Material You fallback color schemes for pre-Android 12 devices
 private val MaterialYouDarkColorScheme = darkColorScheme(
@@ -101,15 +119,18 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
 
-        // Capture any uncaught crash to logcat and local file for immediate diagnostics
-        val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
-        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
-            android.util.Log.e("PiSSH_Crash", "Fatal crash: ${throwable.message}", throwable)
-            runCatching {
-                File(filesDir, "last_crash.txt").writeText(throwable.stackTraceToString())
+        // Capture any uncaught crash to logcat and local file once per process
+        if (crashHandlerInstalled.compareAndSet(false, true)) {
+            val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
+            Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+                android.util.Log.e("PiSSH_Crash", "Fatal crash: ${throwable.message}", throwable)
+                runCatching {
+                    File(filesDir, "last_crash.txt").writeText(throwable.stackTraceToString())
+                }
+                defaultHandler?.uncaughtException(thread, throwable)
             }
-            defaultHandler?.uncaughtException(thread, throwable)
         }
 
         Intent(this, SshForegroundService::class.java).also { intent ->
@@ -120,6 +141,22 @@ class MainActivity : ComponentActivity() {
             val context = LocalContext.current
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
             val isDark = isSystemInDarkTheme()
+
+            LaunchedEffect(isDark, uiState.isTerminalOpen) {
+                val useDarkBars = isDark || uiState.isTerminalOpen
+                val barStyle = if (useDarkBars) {
+                    SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                } else {
+                    SystemBarStyle.light(
+                        android.graphics.Color.TRANSPARENT,
+                        android.graphics.Color.TRANSPARENT
+                    )
+                }
+                enableEdgeToEdge(
+                    statusBarStyle = barStyle,
+                    navigationBarStyle = barStyle
+                )
+            }
 
             // Dynamic Monet Palette on Android 12+ (adapts to user wallpaper), with Material You fallback on older versions
             val colorScheme = remember(isDark) {
@@ -158,11 +195,12 @@ class MainActivity : ComponentActivity() {
 
             MaterialTheme(colorScheme = colorScheme) {
                 Surface(color = MaterialTheme.colorScheme.background) {
-                    if (uiState.connectionStatus == ConnectionStatus.CONNECTED) {
+                    if (uiState.isTerminalOpen) {
                         TerminalScreen(
                             uiState = uiState,
                             onToggleKeepScreenOn = viewModel::toggleKeepScreenOn,
                             onToggleCtrlLatch = viewModel::toggleCtrlLatch,
+                            onToggleAltLatch = viewModel::toggleAltLatch,
                             onUpdateFontSize = viewModel::updateFontSize,
                             onTerminalGeometryChanged = viewModel::onTerminalGeometryChanged,
                             onCharacterTyped = viewModel::onCharacterTyped,
@@ -170,6 +208,10 @@ class MainActivity : ComponentActivity() {
                             onSendCtrlSignal = viewModel::sendCtrlSignal,
                             onSendRawBytes = viewModel::sendRawBytes,
                             onPasteText = viewModel::onPasteText,
+                            onReconnect = viewModel::reconnect,
+                            onCancelConnect = viewModel::cancelConnect,
+                            onCloseTerminal = viewModel::closeTerminal,
+                            onMinimizeToBackground = { moveTaskToBack(true) },
                             onDisconnect = viewModel::disconnect
                         )
                     } else {
@@ -186,7 +228,76 @@ class MainActivity : ComponentActivity() {
                             onDismissSaveSuccess = viewModel::dismissSaveSuccess,
                             onConnectProfile = viewModel::connectProfile,
                             onConnect = viewModel::connect,
+                            onCancelConnect = viewModel::cancelConnect,
+                            onShowError = viewModel::setErrorMessage,
                             onToggleKeepScreenOn = viewModel::toggleKeepScreenOn
+                        )
+                    }
+
+                    val hostKeyPrompt = uiState.pendingHostKeyPrompt
+                    if (hostKeyPrompt != null) {
+                        AlertDialog(
+                            onDismissRequest = { viewModel.respondToHostKeyPrompt(false) },
+                            icon = {
+                                Icon(
+                                    imageVector = if (hostKeyPrompt.isMismatch) Icons.Outlined.Warning else AppIcons.Key,
+                                    contentDescription = null,
+                                    tint = if (hostKeyPrompt.isMismatch) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(28.dp)
+                                )
+                            },
+                            title = {
+                                Text(
+                                    text = if (hostKeyPrompt.isMismatch) "Host Key Changed!" else "Verify Host Key"
+                                )
+                            },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(
+                                        text = if (hostKeyPrompt.isMismatch) {
+                                            "Warning: The ${hostKeyPrompt.keyType} host key for ${hostKeyPrompt.host}:${hostKeyPrompt.port} has changed since your last connection."
+                                        } else {
+                                            "Trust the ${hostKeyPrompt.keyType} host key for ${hostKeyPrompt.host}:${hostKeyPrompt.port}?"
+                                        },
+                                        style = MaterialTheme.typography.bodyMedium
+                                    )
+                                    if (!hostKeyPrompt.previousFingerprint.isNullOrBlank()) {
+                                        Text(
+                                            text = "Previous: ${hostKeyPrompt.previousFingerprint}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Text(
+                                        text = "${if (hostKeyPrompt.isMismatch) "New: " else ""}${hostKeyPrompt.fingerprintSha256}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (hostKeyPrompt.isMismatch) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            },
+                            confirmButton = {
+                                Button(
+                                    onClick = { viewModel.respondToHostKeyPrompt(true) },
+                                    colors = if (hostKeyPrompt.isMismatch) {
+                                        ButtonDefaults.buttonColors(
+                                            containerColor = MaterialTheme.colorScheme.error,
+                                            contentColor = MaterialTheme.colorScheme.onError
+                                        )
+                                    } else {
+                                        ButtonDefaults.buttonColors()
+                                    }
+                                ) {
+                                    Text(if (hostKeyPrompt.isMismatch) "Trust New Key" else "Trust & Connect")
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { viewModel.respondToHostKeyPrompt(false) }) {
+                                    Text("Cancel")
+                                }
+                            }
                         )
                     }
                 }
@@ -203,5 +314,9 @@ class MainActivity : ComponentActivity() {
             stopService(Intent(this, SshForegroundService::class.java))
         }
         super.onDestroy()
+    }
+
+    companion object {
+        private val crashHandlerInstalled = AtomicBoolean(false)
     }
 }

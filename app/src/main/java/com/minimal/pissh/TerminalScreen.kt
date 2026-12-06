@@ -13,7 +13,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,9 +21,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -36,9 +39,10 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.ContentPaste
-import androidx.compose.material.icons.filled.SelectAll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -52,18 +56,22 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.neverEqualPolicy
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
@@ -104,7 +112,9 @@ import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.ceil
 import kotlin.math.roundToInt
@@ -115,6 +125,7 @@ fun TerminalScreen(
     uiState: TerminalUiState,
     onToggleKeepScreenOn: () -> Unit,
     onToggleCtrlLatch: () -> Unit,
+    onToggleAltLatch: () -> Unit,
     onUpdateFontSize: (Float) -> Unit,
     onTerminalGeometryChanged: (cols: Int, rows: Int, widthPx: Int, heightPx: Int) -> Unit,
     onCharacterTyped: (Char) -> Unit,
@@ -122,6 +133,10 @@ fun TerminalScreen(
     onSendCtrlSignal: (Char) -> Unit,
     onSendRawBytes: (ByteArray) -> Unit,
     onPasteText: (String) -> Unit,
+    onReconnect: () -> Unit,
+    onCancelConnect: () -> Unit,
+    onCloseTerminal: () -> Unit,
+    onMinimizeToBackground: () -> Unit,
     onDisconnect: () -> Unit
 ) {
     val context = LocalContext.current
@@ -129,12 +144,15 @@ fun TerminalScreen(
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusRequester = remember { FocusRequester() }
     val listState = rememberLazyListState()
+    val coroutineScope = rememberCoroutineScope()
     val textMeasurer = rememberTextMeasurer(cacheSize = 256)
 
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
     var selection by remember { mutableStateOf<TerminalSelection?>(null) }
     var showContextMenu by remember { mutableStateOf(false) }
     var contextMenuOffset by remember { mutableStateOf(DpOffset.Zero) }
+    var showDisconnectDialog by remember { mutableStateOf(false) }
+    var showLeaveDialog by remember { mutableStateOf(false) }
 
     // Sentinel TextFieldValue with a leading zero-width space and cursor fixed at index 1.
     // Uses neverEqualPolicy() so resetting to the sentinel always resets the IME buffer.
@@ -145,19 +163,24 @@ fun TerminalScreen(
         )
     }
 
-    // Terminal Cursor Blink: blinks at 500ms when idle, resets to solid immediately on movement or typing
-    var cursorBlinkVisible by remember { mutableStateOf(true) }
+    // Draw-phase terminal cursor blink state (reading .value inside Canvas avoids recomposing every 500ms)
+    val cursorBlinkState = remember { mutableStateOf(true) }
 
     LaunchedEffect(
         uiState.cursorRow,
         uiState.cursorCol,
         uiState.terminalLines.size,
-        uiState.terminalLines.lastOrNull()
+        uiState.terminalLines.lastOrNull(),
+        uiState.connectionStatus
     ) {
-        cursorBlinkVisible = true
-        while (true) {
-            delay(500)
-            cursorBlinkVisible = !cursorBlinkVisible
+        if (uiState.connectionStatus != ConnectionStatus.CONNECTED) {
+            cursorBlinkState.value = false
+        } else {
+            cursorBlinkState.value = true
+            while (true) {
+                delay(500)
+                cursorBlinkState.value = !cursorBlinkState.value
+            }
         }
     }
 
@@ -204,17 +227,41 @@ fun TerminalScreen(
         }
     }
 
+    // Track whether the user has manually scrolled up in main scrollback
+    val isAtBottom by remember(uiState.viewportTop, uiState.terminalLines.size) {
+        derivedStateOf {
+            val visible = listState.layoutInfo.visibleItemsInfo
+            if (visible.isEmpty() || uiState.terminalLines.isEmpty()) {
+                true
+            } else {
+                listState.firstVisibleItemIndex >= uiState.viewportTop ||
+                    visible.last().index >= (uiState.terminalLines.size - 2).coerceAtLeast(0)
+            }
+        }
+    }
+    var isUserScrolledUp by remember { mutableStateOf(false) }
+
+    LaunchedEffect(listState.isScrollInProgress, isAtBottom, uiState.isInAltScreen) {
+        if (uiState.isInAltScreen || isAtBottom) {
+            isUserScrolledUp = false
+        } else if (listState.isScrollInProgress) {
+            isUserScrolledUp = true
+        }
+    }
+
     // Keep the active terminal viewport anchored to the buffer's viewportTop (or row 0 in alt screen).
-    // Auto-scroll is paused while a text selection is active so incoming output does not yank the viewport.
+    // Auto-scroll is paused while a text selection is active or the user scrolled up to inspect history.
     LaunchedEffect(
         uiState.isInAltScreen,
         uiState.viewportTop,
         uiState.terminalLines.size,
         uiState.cursorRow,
         viewportSize.height,
-        selection == null
+        selection == null,
+        isUserScrolledUp
     ) {
         if (selection != null) return@LaunchedEffect
+        if (!uiState.isInAltScreen && isUserScrolledUp) return@LaunchedEffect
         if (uiState.terminalLines.isNotEmpty()) {
             val lastIdx = uiState.terminalLines.lastIndex
             if (uiState.isInAltScreen) {
@@ -248,9 +295,25 @@ fun TerminalScreen(
     var dragAnchorWordStart by remember { mutableStateOf(0) }
     var dragAnchorWordEnd by remember { mutableStateOf(0) }
 
+    fun snapToBottomOnInput() {
+        if (isUserScrolledUp) {
+            isUserScrolledUp = false
+        }
+    }
+
+    // Back-gesture handling:
+    // 1. Dismiss selection/menu first
+    // 2. When connected, confirm leaving vs keeping session running in background
+    // 3. When disconnected, return to connections list
     BackHandler(enabled = selection != null || showContextMenu) {
         showContextMenu = false
         selection = null
+    }
+    BackHandler(enabled = selection == null && !showContextMenu && uiState.connectionStatus == ConnectionStatus.CONNECTED) {
+        showLeaveDialog = true
+    }
+    BackHandler(enabled = selection == null && !showContextMenu && uiState.connectionStatus != ConnectionStatus.CONNECTED) {
+        onCloseTerminal()
     }
 
     Column(
@@ -262,10 +325,10 @@ fun TerminalScreen(
             .onPreviewKeyEvent { event ->
                 handleHardwareKeyEvent(
                     event = event,
-                    onCharacterTyped = onCharacterTyped,
-                    onSendVt100 = onSendVt100,
-                    onSendCtrlSignal = onSendCtrlSignal,
-                    onSendRawBytes = onSendRawBytes,
+                    onCharacterTyped = { ch -> snapToBottomOnInput(); onCharacterTyped(ch) },
+                    onSendVt100 = { seq -> snapToBottomOnInput(); onSendVt100(seq) },
+                    onSendCtrlSignal = { sig -> snapToBottomOnInput(); onSendCtrlSignal(sig) },
+                    onSendRawBytes = { bytes -> snapToBottomOnInput(); onSendRawBytes(bytes) },
                     hasSelection = selection != null,
                     onCopySelection = {
                         val text = selection?.extractText(uiState.terminalLines)
@@ -283,6 +346,7 @@ fun TerminalScreen(
                         val pasted = getClipboardText(context)
                         if (!pasted.isNullOrEmpty()) {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            snapToBottomOnInput()
                             onPasteText(pasted)
                             selection = null
                             showContextMenu = false
@@ -330,7 +394,7 @@ fun TerminalScreen(
                         }
                     ) {
                         Icon(
-                            imageVector = Icons.Default.ContentCopy,
+                            imageVector = AppIcons.ContentCopy,
                             contentDescription = "Copy",
                             tint = Color(0xFF58A6FF)
                         )
@@ -346,24 +410,27 @@ fun TerminalScreen(
                         }
                     ) {
                         Icon(
-                            imageVector = Icons.Default.SelectAll,
+                            imageVector = AppIcons.SelectAll,
                             contentDescription = "Select All",
                             tint = Color(0xFFC9D1D9)
                         )
                     }
-                    // Paste action
-                    val clipboardText = getClipboardText(context)
-                    if (!clipboardText.isNullOrEmpty()) {
+                    // Paste action (check metadata only so Android 12+ doesn't spam paste toasts during recomposition)
+                    if (hasClipboardText(context)) {
                         IconButton(
                             onClick = {
-                                onPasteText(clipboardText)
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                val clipboardText = getClipboardText(context)
+                                if (!clipboardText.isNullOrEmpty()) {
+                                    snapToBottomOnInput()
+                                    onPasteText(clipboardText)
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
                                 selection = null
                                 showContextMenu = false
                             }
                         ) {
                             Icon(
-                                imageVector = Icons.Default.ContentPaste,
+                                imageVector = AppIcons.ContentPaste,
                                 contentDescription = "Paste",
                                 tint = Color(0xFF3FB950)
                             )
@@ -379,15 +446,16 @@ fun TerminalScreen(
                 title = {
                     Column {
                         Text(
-                            text = uiState.activeProfile.label,
+                            text = uiState.activeProfile.label.ifBlank { uiState.activeProfile.host },
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
+                            color = Color(0xFFE6EDF3),
                             maxLines = 1
                         )
                         Text(
-                            text = "${uiState.activeProfile.username}@${uiState.activeProfile.host} • ${uiState.ptyCols}×${uiState.ptyRows} • ${uiState.fontSizeSp.roundToInt()}sp",
+                            text = "${uiState.activeProfile.username}@${uiState.activeProfile.host} • ${uiState.ptyCols}×${uiState.ptyRows} • ${formatFontSize(uiState.fontSizeSp)}sp",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = Color(0xFF8B949E),
                             maxLines = 1
                         )
                     }
@@ -405,22 +473,26 @@ fun TerminalScreen(
                             color = if (uiState.keepScreenOn) {
                                 Color(0xFF3FB950)
                             } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
+                                Color(0xFF8B949E)
                             },
                             style = MaterialTheme.typography.labelMedium
                         )
                     }
 
-                    // Disconnect Action
+                    // Disconnect / Close Action
                     TextButton(
                         onClick = {
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            onDisconnect()
+                            if (uiState.connectionStatus == ConnectionStatus.CONNECTED) {
+                                showDisconnectDialog = true
+                            } else {
+                                onCloseTerminal()
+                            }
                         }
                     ) {
                         Text(
-                            text = "Disconnect",
-                            color = MaterialTheme.colorScheme.error,
+                            text = if (uiState.connectionStatus == ConnectionStatus.CONNECTED) "Disconnect" else "Close",
+                            color = Color(0xFFF85149),
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Bold
                         )
@@ -432,7 +504,61 @@ fun TerminalScreen(
             )
         }
 
+        // In-terminal Disconnect / Reconnecting Banner (preserves scrollback for reading/copying)
+        if (uiState.connectionStatus == ConnectionStatus.CONNECTING) {
+            Surface(
+                color = Color(0xFF1C2533),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = Color(0xFF58A6FF)
+                    )
+                    Text(
+                        text = uiState.statusMessage ?: "Reconnecting...",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color(0xFFE6EDF3),
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = onCancelConnect) {
+                        Text("Cancel", color = Color(0xFFF85149), fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        } else if (uiState.connectionStatus == ConnectionStatus.DISCONNECTED) {
+            Surface(
+                color = Color(0xFF2D1619),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = uiState.disconnectBannerMessage ?: "Disconnected",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color(0xFFFFB4AB),
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = onReconnect) {
+                        Text("Reconnect", color = Color(0xFF58A6FF), fontWeight = FontWeight.Bold)
+                    }
+                    TextButton(onClick = onCloseTerminal) {
+                        Text("Close", color = Color(0xFFC9D1D9))
+                    }
+                }
+            }
+        }
+
         // Monospace Terminal Output Canvas with Gestures (Pinch-to-Zoom, Long-Press Selection, Drag)
+        var pendingZoomFontSize by remember { mutableStateOf(uiState.fontSizeSp) }
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -441,13 +567,19 @@ fun TerminalScreen(
                 .onSizeChanged { viewportSize = it }
                 .pointerInput(Unit) {
                     detectTerminalGestures(
+                        onZoomStart = {
+                            pendingZoomFontSize = currentUiState.fontSizeSp
+                        },
                         onZoom = { zoom ->
                             if (zoom != 1f) {
-                                val updated = (currentUiState.fontSizeSp * zoom).coerceIn(
+                                pendingZoomFontSize = (pendingZoomFontSize * zoom).coerceIn(
                                     TerminalViewModel.MIN_FONT_SIZE_SP,
                                     TerminalViewModel.MAX_FONT_SIZE_SP
                                 )
-                                currentOnUpdateFontSize(updated)
+                                val snapped = (pendingZoomFontSize * 2f).roundToInt() / 2f
+                                if (snapped != currentUiState.fontSizeSp) {
+                                    currentOnUpdateFontSize(snapped)
+                                }
                             }
                         },
                         onTap = {
@@ -511,28 +643,58 @@ fun TerminalScreen(
                 modifier = Modifier.fillMaxSize()
             ) {
                 itemsIndexed(uiState.terminalLines) { index, line ->
-                    val isCursorLine = (index == uiState.cursorRow) && uiState.cursorVisible && cursorBlinkVisible
-                    val displayLine = if (isCursorLine) {
-                        buildLineWithCursor(
-                            line = line,
-                            cursorCol = uiState.cursorCol,
-                            cursorColor = Color(0xFF58A6FF),
-                            cursorTextColor = Color(0xFF0D1117)
-                        )
-                    } else {
-                        line
-                    }
-
+                    val isCursorRow = (index == uiState.cursorRow) && uiState.cursorVisible
                     val selectedColRange = selection?.getSelectedColRange(index, line.text.length)
 
                     TerminalLineRow(
-                        line = displayLine,
+                        line = line,
                         textMeasurer = textMeasurer,
                         textStyle = terminalTextStyle,
                         charWidthPx = charWidthPx,
                         charHeightDp = charHeightDp,
+                        isCursorRow = isCursorRow,
+                        cursorCol = uiState.cursorCol,
+                        isCursorBlinkVisible = { cursorBlinkState.value },
                         selectedColRange = selectedColRange
                     )
+                }
+            }
+
+            // Floating "Jump to Bottom" pill when scrolled up in scrollback
+            if (!uiState.isInAltScreen && isUserScrolledUp && selection == null && uiState.terminalLines.isNotEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = Color(0xFF1F6FEB),
+                    contentColor = Color.White,
+                    shadowElevation = 6.dp,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(12.dp)
+                        .clickable {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            isUserScrolledUp = false
+                            coroutineScope.launch {
+                                val target = uiState.viewportTop.coerceIn(0, uiState.terminalLines.lastIndex)
+                                listState.scrollToItem(target)
+                            }
+                        }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = AppIcons.ArrowDownward,
+                            contentDescription = "Jump to bottom",
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "Bottom",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             }
 
@@ -560,7 +722,7 @@ fun TerminalScreen(
                             },
                             leadingIcon = {
                                 Icon(
-                                    imageVector = Icons.Default.ContentCopy,
+                                    imageVector = AppIcons.ContentCopy,
                                     contentDescription = "Copy"
                                 )
                             }
@@ -568,19 +730,23 @@ fun TerminalScreen(
                     }
                 }
 
-                val clipboardText = remember(showContextMenu) { getClipboardText(context) }
-                if (!clipboardText.isNullOrEmpty()) {
+                val hasClip = remember(showContextMenu) { hasClipboardText(context) }
+                if (hasClip) {
                     DropdownMenuItem(
                         text = { Text("Paste") },
                         onClick = {
-                            onPasteText(clipboardText)
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            val clipboardText = getClipboardText(context)
+                            if (!clipboardText.isNullOrEmpty()) {
+                                snapToBottomOnInput()
+                                onPasteText(clipboardText)
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
                             selection = null
                             showContextMenu = false
                         },
                         leadingIcon = {
                             Icon(
-                                imageVector = Icons.Default.ContentPaste,
+                                imageVector = AppIcons.ContentPaste,
                                 contentDescription = "Paste"
                             )
                         }
@@ -599,7 +765,7 @@ fun TerminalScreen(
                     },
                     leadingIcon = {
                         Icon(
-                            imageVector = Icons.Default.SelectAll,
+                            imageVector = AppIcons.SelectAll,
                             contentDescription = "Select All"
                         )
                     }
@@ -611,12 +777,13 @@ fun TerminalScreen(
                 value = softInputValue,
                 onValueChange = { newValue ->
                     val currentText = newValue.text
+                    snapToBottomOnInput()
                     if (!currentText.contains('\u200B')) {
                         // Soft keyboard Backspace deleted the sentinel character
                         onSendRawBytes(byteArrayOf(0x7F))
                     } else {
                         val added = currentText.replace("\u200B", "")
-                        if (added.length > 1 && !uiState.ctrlLatched) {
+                        if (added.length > 1 && !uiState.ctrlLatched && !uiState.altLatched) {
                             onSendRawBytes(added.replace('\n', '\r').toByteArray(Charsets.UTF_8))
                         } else {
                             for (ch in added) {
@@ -637,8 +804,8 @@ fun TerminalScreen(
                     imeAction = ImeAction.Send
                 ),
                 keyboardActions = KeyboardActions(
-                    onSend = { onSendRawBytes(byteArrayOf(0x0D)) },
-                    onDone = { onSendRawBytes(byteArrayOf(0x0D)) }
+                    onSend = { snapToBottomOnInput(); onSendRawBytes(byteArrayOf(0x0D)) },
+                    onDone = { snapToBottomOnInput(); onSendRawBytes(byteArrayOf(0x0D)) }
                 ),
                 cursorBrush = SolidColor(Color.Transparent),
                 textStyle = TextStyle(fontSize = 1.sp, color = Color.Transparent),
@@ -652,10 +819,15 @@ fun TerminalScreen(
         // Touch Accessory Bar above Soft Keyboard
         TouchAccessoryBar(
             ctrlLatched = uiState.ctrlLatched,
+            altLatched = uiState.altLatched,
             hasSelection = selection != null,
             onToggleCtrl = {
                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 onToggleCtrlLatch()
+            },
+            onToggleAlt = {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onToggleAltLatch()
             },
             onCopyOrSelect = {
                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -670,8 +842,9 @@ fun TerminalScreen(
                     selection = null
                     showContextMenu = false
                 } else {
-                    keyboardController?.hide()
                     val lines = uiState.terminalLines
+                    if (lines.isEmpty()) return@TouchAccessoryBar
+                    keyboardController?.hide()
                     val targetRow = (uiState.cursorRow.coerceIn(0, lines.lastIndex) downTo 0)
                         .firstOrNull { lines[it].text.isNotBlank() }
                         ?: uiState.cursorRow.coerceIn(0, lines.lastIndex)
@@ -687,16 +860,24 @@ fun TerminalScreen(
             },
             onSendVt100 = { seq ->
                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                snapToBottomOnInput()
                 onSendVt100(seq)
+            },
+            onSendChar = { ch ->
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                snapToBottomOnInput()
+                onCharacterTyped(ch)
             },
             onSendCtrlSignal = { sig ->
                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                snapToBottomOnInput()
                 onSendCtrlSignal(sig)
             },
             onPaste = {
                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 val pasted = getClipboardText(context)
                 if (!pasted.isNullOrEmpty()) {
+                    snapToBottomOnInput()
                     onPasteText(pasted)
                     selection = null
                     showContextMenu = false
@@ -704,28 +885,132 @@ fun TerminalScreen(
             }
         )
     }
+
+    if (showDisconnectDialog) {
+        AlertDialog(
+            onDismissRequest = { showDisconnectDialog = false },
+            title = { Text("Disconnect Session?") },
+            text = {
+                Text("Close the active SSH session to ${uiState.activeProfile.label.ifBlank { uiState.activeProfile.host }}?")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDisconnectDialog = false
+                        onDisconnect()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                ) {
+                    Text("Disconnect")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDisconnectDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showLeaveDialog) {
+        AlertDialog(
+            onDismissRequest = { showLeaveDialog = false },
+            title = { Text("Active SSH Session") },
+            text = {
+                Text("Keep the SSH session running in the background or disconnect now?")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showLeaveDialog = false
+                        onMinimizeToBackground()
+                    }
+                ) {
+                    Text("Keep Running")
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = { showLeaveDialog = false }) {
+                        Text("Cancel")
+                    }
+                    TextButton(
+                        onClick = {
+                            showLeaveDialog = false
+                            onDisconnect()
+                        }
+                    ) {
+                        Text("Disconnect", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            }
+        )
+    }
+}
+
+private fun formatFontSize(sizeSp: Float): String {
+    val halfSteps = (sizeSp * 2f).roundToInt()
+    return if (halfSteps % 2 == 0) {
+        (halfSteps / 2).toString()
+    } else {
+        "${halfSteps / 2}.5"
+    }
 }
 
 @Composable
 private fun TouchAccessoryBar(
     ctrlLatched: Boolean,
+    altLatched: Boolean,
     hasSelection: Boolean,
     onToggleCtrl: () -> Unit,
+    onToggleAlt: () -> Unit,
     onCopyOrSelect: () -> Unit,
     onSendVt100: (String) -> Unit,
+    onSendChar: (Char) -> Unit,
     onSendCtrlSignal: (Char) -> Unit,
     onPaste: () -> Unit
 ) {
+    val scrollState = rememberScrollState()
+    val barBg = Color(0xFF161B22)
     Surface(
-        color = Color(0xFF161B22),
+        color = barBg,
         tonalElevation = 4.dp,
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 6.dp, vertical = 6.dp),
+                .drawWithContent {
+                    drawContent()
+                    val fadeWidth = 20.dp.toPx()
+                    if (scrollState.canScrollBackward) {
+                        drawRect(
+                            brush = Brush.horizontalGradient(
+                                colors = listOf(barBg, Color.Transparent),
+                                startX = 0f,
+                                endX = fadeWidth
+                            ),
+                            topLeft = Offset.Zero,
+                            size = Size(fadeWidth, size.height)
+                        )
+                    }
+                    if (scrollState.canScrollForward) {
+                        drawRect(
+                            brush = Brush.horizontalGradient(
+                                colors = listOf(Color.Transparent, barBg),
+                                startX = size.width - fadeWidth,
+                                endX = size.width
+                            ),
+                            topLeft = Offset(size.width - fadeWidth, 0f),
+                            size = Size(fadeWidth, size.height)
+                        )
+                    }
+                }
+                .horizontalScroll(scrollState)
+                .padding(horizontal = 6.dp, vertical = 5.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -734,29 +1019,44 @@ private fun TouchAccessoryBar(
                 isHighlighted = ctrlLatched,
                 onClick = onToggleCtrl
             )
+            AccessoryKeyButton(
+                label = "ALT",
+                isHighlighted = altLatched,
+                onClick = onToggleAlt
+            )
             AccessoryKeyButton(label = "ESC", onClick = { onSendVt100("\u001B") })
             AccessoryKeyButton(label = "TAB", onClick = { onSendVt100("\t") })
 
-            // VT100 Arrow Navigation Keys
-            AccessoryKeyButton(label = "▲", onClick = { onSendVt100("\u001B[A") })
-            AccessoryKeyButton(label = "▼", onClick = { onSendVt100("\u001B[B") })
-            AccessoryKeyButton(label = "◄", onClick = { onSendVt100("\u001B[D") })
-            AccessoryKeyButton(label = "►", onClick = { onSendVt100("\u001B[C") })
+            // VT100 Arrow Navigation Keys with press-and-hold auto-repeat
+            RepeatingAccessoryKeyButton(label = "▲", onRepeat = { onSendVt100("\u001B[A") })
+            RepeatingAccessoryKeyButton(label = "▼", onRepeat = { onSendVt100("\u001B[B") })
+            RepeatingAccessoryKeyButton(label = "◄", onRepeat = { onSendVt100("\u001B[D") })
+            RepeatingAccessoryKeyButton(label = "►", onRepeat = { onSendVt100("\u001B[C") })
+
+            // Quick shell symbols
+            AccessoryKeyButton(label = "|", onClick = { onSendChar('|') })
+            AccessoryKeyButton(label = "/", onClick = { onSendChar('/') })
+            AccessoryKeyButton(label = "-", onClick = { onSendChar('-') })
+            AccessoryKeyButton(label = "~", onClick = { onSendChar('~') })
 
             // Common Signals
             AccessoryKeyButton(label = "Ctrl+C", onClick = { onSendCtrlSignal('C') })
             AccessoryKeyButton(label = "Ctrl+D", onClick = { onSendCtrlSignal('D') })
             AccessoryKeyButton(label = "Ctrl+Z", onClick = { onSendCtrlSignal('Z') })
 
-            // Selection & Copy
+            // Selection & Copy / Paste
             AccessoryKeyButton(
                 label = if (hasSelection) "Copy" else "Select",
                 isHighlighted = hasSelection,
                 onClick = onCopyOrSelect
             )
-
-            // Clipboard Paste
             AccessoryKeyButton(label = "Paste", onClick = onPaste)
+
+            // Navigation keys
+            AccessoryKeyButton(label = "HOME", onClick = { onSendVt100("\u001B[H") })
+            AccessoryKeyButton(label = "END", onClick = { onSendVt100("\u001B[F") })
+            AccessoryKeyButton(label = "PGUP", onClick = { onSendVt100("\u001B[5~") })
+            AccessoryKeyButton(label = "PGDN", onClick = { onSendVt100("\u001B[6~") })
         }
     }
 }
@@ -774,9 +1074,70 @@ private fun AccessoryKeyButton(
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
+            .heightIn(min = 38.dp)
+            .widthIn(min = 40.dp)
             .background(bgColor, RoundedCornerShape(6.dp))
             .border(1.dp, borderColor, RoundedCornerShape(6.dp))
             .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 7.dp)
+    ) {
+        Text(
+            text = label,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            color = textColor
+        )
+    }
+}
+
+@Composable
+private fun RepeatingAccessoryKeyButton(
+    label: String,
+    onRepeat: () -> Unit
+) {
+    var isPressed by remember { mutableStateOf(false) }
+    val currentOnRepeat by rememberUpdatedState(onRepeat)
+
+    val bgColor = if (isPressed) Color(0xFF1F6FEB) else Color(0xFF21262D)
+    val borderColor = if (isPressed) Color(0xFF58A6FF) else Color(0xFF30363D)
+    val textColor = if (isPressed) Color.White else Color(0xFFC9D1D9)
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .heightIn(min = 38.dp)
+            .widthIn(min = 40.dp)
+            .background(bgColor, RoundedCornerShape(6.dp))
+            .border(1.dp, borderColor, RoundedCornerShape(6.dp))
+            .pointerInput(Unit) {
+                coroutineScope {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        down.consume()
+                        isPressed = true
+                        currentOnRepeat()
+                        val repeatJob = launch {
+                            delay(350)
+                            while (true) {
+                                currentOnRepeat()
+                                delay(65)
+                            }
+                        }
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val stillPressed = event.changes.any { it.id == down.id && it.pressed }
+                                if (!stillPressed) break
+                                event.changes.forEach { if (it.id == down.id) it.consume() }
+                            }
+                        } finally {
+                            repeatJob.cancel()
+                            isPressed = false
+                        }
+                    }
+                }
+            }
             .padding(horizontal = 10.dp, vertical = 7.dp)
     ) {
         Text(
@@ -937,12 +1298,152 @@ fun buildLineWithCursor(
     }
 }
 
+internal data class BgRectRun(val startCol: Int, val endCol: Int, val color: Color)
+internal data class FgTextRun(val startCol: Int, val text: AnnotatedString)
+internal data class BoxGlyphRun(val col: Int, val ch: Char, val color: Color)
+
+internal data class PreparedTerminalLine(
+    val bgRuns: List<BgRectRun>,
+    val textRuns: List<FgTextRun>,
+    val boxGlyphs: List<BoxGlyphRun>
+)
+
+internal fun prepareTerminalLine(line: AnnotatedString, defaultFgColor: Color): PreparedTerminalLine {
+    val text = line.text
+    val spans = line.spanStyles
+    if (text.isEmpty() && spans.isEmpty()) {
+        return PreparedTerminalLine(emptyList(), emptyList(), emptyList())
+    }
+
+    val bgRuns = if (spans.isEmpty()) {
+        emptyList()
+    } else {
+        buildList {
+            for (span in spans) {
+                val bg = span.item.background
+                if (bg != Color.Unspecified && bg != Color.Transparent && span.end > span.start) {
+                    add(BgRectRun(span.start, span.end, bg))
+                }
+            }
+        }
+    }
+
+    val strippedLine = if (bgRuns.isEmpty()) {
+        line
+    } else {
+        AnnotatedString.Builder(text).apply {
+            for (span in spans) {
+                if (span.end > span.start && span.start < text.length) {
+                    val s = span.start.coerceAtLeast(0)
+                    val e = span.end.coerceAtMost(text.length)
+                    if (e > s) {
+                        val strippedStyle = span.item.copy(background = Color.Unspecified)
+                        if (strippedStyle != SpanStyle()) {
+                            addStyle(strippedStyle, s, e)
+                        }
+                    }
+                }
+            }
+        }.toAnnotatedString()
+    }
+
+    if (text.isEmpty()) {
+        return PreparedTerminalLine(bgRuns, emptyList(), emptyList())
+    }
+
+    var spansSortedNonOverlapping = true
+    var prevEnd = -1
+    for (span in spans) {
+        if (span.start < prevEnd) {
+            spansSortedNonOverlapping = false
+            break
+        }
+        prevEnd = span.end
+    }
+    var spanSweepIdx = 0
+
+    fun resolveFgSweep(col: Int): Color {
+        if (!spansSortedNonOverlapping) {
+            return resolveFgColorAt(line, col, defaultFgColor)
+        }
+        while (spanSweepIdx < spans.size && spans[spanSweepIdx].end <= col) {
+            spanSweepIdx++
+        }
+        if (spanSweepIdx < spans.size) {
+            val sp = spans[spanSweepIdx]
+            if (col >= sp.start && col < sp.end && sp.item.color != Color.Unspecified) {
+                return sp.item.color
+            }
+        }
+        return defaultFgColor
+    }
+
+    val boxGlyphs = mutableListOf<BoxGlyphRun>()
+    val textRuns = mutableListOf<FgTextRun>()
+    val len = text.length
+    var col = 0
+    while (col < len) {
+        val ch = text[col]
+        if (ch == WIDE_CHAR_PAD) {
+            col++
+            continue
+        }
+        val code = ch.code
+        if (code in 0x2500..0x259F) {
+            boxGlyphs.add(BoxGlyphRun(col, ch, resolveFgSweep(col)))
+            col++
+        } else if (code in 0x20..0x7E) {
+            var runEnd = col + 1
+            var allSpaces = (ch == ' ')
+            while (runEnd < len) {
+                val c = text[runEnd]
+                if (c.code !in 0x20..0x7E) break
+                if (c != ' ') allSpaces = false
+                runEnd++
+            }
+            val hasDecorations = spans.any {
+                it.start < runEnd && it.end > col &&
+                    it.item.textDecoration != null &&
+                    it.item.textDecoration != TextDecoration.None
+            }
+            if (!allSpaces || hasDecorations) {
+                val sub = if (col == 0 && runEnd == len) {
+                    strippedLine
+                } else {
+                    strippedLine.subSequence(col, runEnd)
+                }
+                textRuns.add(FgTextRun(col, sub))
+            }
+            col = runEnd
+        } else {
+            val charCount = if (Character.isHighSurrogate(ch) && col + 1 < len && Character.isLowSurrogate(text[col + 1])) {
+                2
+            } else {
+                1
+            }
+            val sub = if (col == 0 && charCount == len) {
+                strippedLine
+            } else {
+                strippedLine.subSequence(col, col + charCount)
+            }
+            textRuns.add(FgTextRun(col, sub))
+            col += charCount
+        }
+    }
+
+    return PreparedTerminalLine(
+        bgRuns = bgRuns,
+        textRuns = textRuns,
+        boxGlyphs = boxGlyphs
+    )
+}
+
 /**
  * Renders a single terminal row locked to a strict monospace character grid ([charWidthPx] x [charHeightDp]).
- * - Background spans fill exact cell bounds edge-to-edge without vertical line-height gaps.
+ * - Line spans/runs are pre-parsed once per [AnnotatedString] (zero per-frame allocations).
+ * - Cursor blink is read inside [Canvas] so blinking incurs zero recompositions.
  * - Box-drawing (U+2500..U+257F) and Block Element (U+2580..U+259F) characters are drawn geometrically
  *   inside their exact cell so fallback font widths never stretch lines or skew TUI borders/logos.
- * - Non-ASCII symbols are anchored to their exact column offset so subsequent columns never drift.
  */
 @Composable
 private fun TerminalLineRow(
@@ -951,9 +1452,12 @@ private fun TerminalLineRow(
     textStyle: TextStyle,
     charWidthPx: Float,
     charHeightDp: Dp,
+    isCursorRow: Boolean = false,
+    cursorCol: Int = 0,
+    isCursorBlinkVisible: () -> Boolean = { false },
     selectedColRange: IntRange? = null
 ) {
-    if (line.text.isEmpty() && line.spanStyles.isEmpty() && selectedColRange == null) {
+    if (line.text.isEmpty() && line.spanStyles.isEmpty() && selectedColRange == null && !isCursorRow) {
         Spacer(
             modifier = Modifier
                 .fillMaxWidth()
@@ -962,102 +1466,129 @@ private fun TerminalLineRow(
         return
     }
 
+    val prepared = remember(line, textStyle.color) {
+        prepareTerminalLine(line, textStyle.color)
+    }
+
+    val safeCursorCol = cursorCol.coerceAtLeast(0)
+    val cursorTextGlyph = remember(line, safeCursorCol, isCursorRow) {
+        val text = line.text
+        if (!isCursorRow || safeCursorCol >= text.length) {
+            null
+        } else {
+            val ch = text[safeCursorCol]
+            if (ch == ' ' || ch == WIDE_CHAR_PAD || ch.code in 0x2500..0x259F) {
+                null
+            } else {
+                val count = if (Character.isHighSurrogate(ch) &&
+                    safeCursorCol + 1 < text.length &&
+                    Character.isLowSurrogate(text[safeCursorCol + 1])
+                ) 2 else 1
+                AnnotatedString(
+                    text = text.substring(safeCursorCol, safeCursorCol + count),
+                    spanStyles = listOf(
+                        AnnotatedString.Range(
+                            SpanStyle(
+                                color = Color(0xFF0D1117),
+                                fontWeight = FontWeight.Bold
+                            ),
+                            0,
+                            count
+                        )
+                    )
+                )
+            }
+        }
+    }
+
     Canvas(
         modifier = Modifier
             .fillMaxWidth()
             .height(charHeightDp)
     ) {
         val rowHeight = size.height
-        val text = line.text
 
         // 1. Draw cell background spans edge-to-edge
-        for (span in line.spanStyles) {
-            val bg = span.item.background
-            if (bg != Color.Unspecified && bg != Color.Transparent && span.end > span.start) {
-                val left = span.start * charWidthPx
-                val width = (span.end - span.start) * charWidthPx
-                if (left < size.width) {
-                    drawRect(
-                        color = bg,
-                        topLeft = Offset(left, 0f),
-                        size = Size(width.coerceAtMost(size.width - left), rowHeight)
-                    )
-                }
+        for (bg in prepared.bgRuns) {
+            val left = bg.startCol * charWidthPx
+            if (left < size.width) {
+                val width = (bg.endCol - bg.startCol) * charWidthPx
+                drawRect(
+                    color = bg.color,
+                    topLeft = Offset(left, 0f),
+                    size = Size(width.coerceAtMost(size.width - left), rowHeight)
+                )
             }
         }
 
-        // 2. Draw foreground glyphs and geometric box/block elements locked to column cells
-        if (text.isNotEmpty()) {
-            var col = 0
-            val len = text.length
-            while (col < len) {
-                val x = col * charWidthPx
-                if (x >= size.width) break
+        // 2. Draw geometric box-drawing / block glyphs
+        for (box in prepared.boxGlyphs) {
+            val x = box.col * charWidthPx
+            if (x < size.width) {
+                drawBoxOrBlockChar(
+                    ch = box.ch,
+                    left = x,
+                    top = 0f,
+                    width = charWidthPx,
+                    height = rowHeight,
+                    color = box.color
+                )
+            }
+        }
 
-                val ch = text[col]
-                if (ch == WIDE_CHAR_PAD) {
-                    col++
-                    continue
-                }
-                val code = ch.code
-                if (code in 0x2500..0x259F) {
-                    val fgColor = resolveFgColorAt(line, col, textStyle.color)
-                    drawBoxOrBlockChar(
-                        ch = ch,
-                        left = x,
-                        top = 0f,
-                        width = charWidthPx,
-                        height = rowHeight,
-                        color = fgColor
-                    )
-                    col++
-                } else if (code in 0x20..0x7E) {
-                    var runEnd = col + 1
-                    var allSpaces = (ch == ' ')
-                    while (runEnd < len) {
-                        val c = text[runEnd]
-                        if (c.code !in 0x20..0x7E) break
-                        if (c != ' ') allSpaces = false
-                        runEnd++
-                    }
-                    val hasDecorations = line.spanStyles.any {
-                        it.start < runEnd && it.end > col &&
-                            it.item.textDecoration != null &&
-                            it.item.textDecoration != TextDecoration.None
-                    }
-                    if (!allSpaces || hasDecorations) {
-                        val sub = sliceWithoutBackground(line, col, runEnd)
+        // 3. Draw foreground text runs
+        for (run in prepared.textRuns) {
+            val x = run.startCol * charWidthPx
+            if (x < size.width) {
+                drawText(
+                    textMeasurer = textMeasurer,
+                    text = run.text,
+                    topLeft = Offset(x, 0f),
+                    style = textStyle,
+                    softWrap = false,
+                    maxLines = 1
+                )
+            }
+        }
+
+        // 4. Draw cursor in draw phase without triggering recomposition on blink
+        if (isCursorRow && isCursorBlinkVisible()) {
+            val cursorLeft = safeCursorCol * charWidthPx
+            if (cursorLeft < size.width) {
+                val cursorColor = Color(0xFF58A6FF)
+                val cursorW = charWidthPx.coerceAtMost(size.width - cursorLeft)
+                drawRect(
+                    color = cursorColor,
+                    topLeft = Offset(cursorLeft, 0f),
+                    size = Size(cursorW, rowHeight)
+                )
+                val text = line.text
+                if (safeCursorCol < text.length) {
+                    val ch = text[safeCursorCol]
+                    if (ch.code in 0x2500..0x259F) {
+                        drawBoxOrBlockChar(
+                            ch = ch,
+                            left = cursorLeft,
+                            top = 0f,
+                            width = charWidthPx,
+                            height = rowHeight,
+                            color = Color(0xFF0D1117)
+                        )
+                    } else if (cursorTextGlyph != null) {
                         drawText(
                             textMeasurer = textMeasurer,
-                            text = sub,
-                            topLeft = Offset(x, 0f),
+                            text = cursorTextGlyph,
+                            topLeft = Offset(cursorLeft, 0f),
                             style = textStyle,
                             softWrap = false,
                             maxLines = 1
                         )
                     }
-                    col = runEnd
-                } else {
-                    val charCount = if (Character.isHighSurrogate(ch) && col + 1 < len && Character.isLowSurrogate(text[col + 1])) {
-                        2
-                    } else {
-                        1
-                    }
-                    val sub = sliceWithoutBackground(line, col, col + charCount)
-                    drawText(
-                        textMeasurer = textMeasurer,
-                        text = sub,
-                        topLeft = Offset(x, 0f),
-                        style = textStyle,
-                        softWrap = false,
-                        maxLines = 1
-                    )
-                    col += charCount
                 }
             }
         }
 
-        // 3. Draw selection highlight over the line
+        // 5. Draw selection highlight over the line
         if (selectedColRange != null && selectedColRange.first <= selectedColRange.last) {
             val selStart = selectedColRange.first.coerceAtLeast(0)
             val selEnd = (selectedColRange.last + 1).coerceAtLeast(selStart)
@@ -1082,25 +1613,6 @@ private fun resolveFgColorAt(line: AnnotatedString, index: Int, defaultColor: Co
         }
     }
     return resolved
-}
-
-private fun sliceWithoutBackground(line: AnnotatedString, start: Int, end: Int): AnnotatedString {
-    val subText = line.text.substring(start, end)
-    val builder = AnnotatedString.Builder(subText)
-    for (span in line.spanStyles) {
-        if (span.start < end && span.end > start) {
-            val clampedStart = (span.start - start).coerceIn(0, subText.length)
-            val clampedEnd = (span.end - start).coerceIn(0, subText.length)
-            if (clampedEnd > clampedStart) {
-                builder.addStyle(
-                    span.item.copy(background = Color.Unspecified),
-                    clampedStart,
-                    clampedEnd
-                )
-            }
-        }
-    }
-    return builder.toAnnotatedString()
 }
 
 private fun DrawScope.drawBoxOrBlockChar(
@@ -1245,6 +1757,13 @@ private fun copyToClipboard(context: Context, text: String) {
     clipboard.setPrimaryClip(clip)
 }
 
+private fun hasClipboardText(context: Context): Boolean {
+    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return false
+    if (!clipboard.hasPrimaryClip()) return false
+    val desc = clipboard.primaryClipDescription ?: return true
+    return desc.hasMimeType("text/*")
+}
+
 private fun getClipboardText(context: Context): String? {
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
     return clipboard?.primaryClip
@@ -1281,6 +1800,7 @@ private fun findPositionFromOffset(
 }
 
 private suspend fun PointerInputScope.detectTerminalGestures(
+    onZoomStart: () -> Unit,
     onZoom: (Float) -> Unit,
     onTap: (Offset) -> Unit,
     onLongPressStart: (Offset) -> Unit,
@@ -1320,6 +1840,9 @@ private suspend fun PointerInputScope.detectTerminalGestures(
             }
             "CANCEL" -> Unit
             "SCROLL", "ZOOM" -> {
+                if (gestureType == "ZOOM") {
+                    onZoomStart()
+                }
                 // Single-finger scroll passes through unconsumed to LazyColumn;
                 // if a second finger touches down at any point, handle pinch-to-zoom.
                 while (true) {
@@ -1330,7 +1853,9 @@ private suspend fun PointerInputScope.detectTerminalGestures(
                         val p1 = activePointers[0].position
                         val p2 = activePointers[1].position
                         val currentDistance = (p1 - p2).getDistance()
-                        if (previousDistance > 0f && currentDistance > 0f) {
+                        if (previousDistance == 0f) {
+                            onZoomStart()
+                        } else if (currentDistance > 0f) {
                             onZoom(currentDistance / previousDistance)
                         }
                         previousDistance = currentDistance

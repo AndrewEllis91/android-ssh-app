@@ -506,4 +506,56 @@ class AnsiTerminalBufferTest {
         assertEquals(14, snap.cursorRow)
         assertEquals(7, snap.cursorCol)
     }
+
+    @Test
+    fun `evicts oldest scrollback lines at O(1) once maxLines is exceeded`() {
+        val buffer = AnsiTerminalBuffer(maxLines = 10, initialCols = 40, initialRows = 5)
+        for (i in 0 until 25) {
+            buffer.appendBytes("row$i".toByteArray(Charsets.UTF_8))
+            if (i < 24) buffer.appendBytes("\r\n".toByteArray(Charsets.UTF_8))
+        }
+        val snap = buffer.captureSnapshot()
+        assertEquals(10, snap.lines.size)
+        assertEquals((15..24).map { "row$it" }, snap.lines.map { it.text })
+        assertEquals(9, snap.cursorRow)
+        assertEquals(5, snap.viewportTop)
+    }
+
+    @Test
+    fun `handles omitted and colon CSI parameters cleanly without allocations`() {
+        val buffer = AnsiTerminalBuffer(initialCols = 40, initialRows = 10)
+        buffer.appendBytes("\u001B[5;10H".toByteArray(Charsets.UTF_8))
+        assertEquals(4, buffer.currentCursorRow)
+        assertEquals(9, buffer.currentCursorCol)
+
+        // Omitted first parameter defaults row to 1 (0-based 0), column to 5 (0-based 4)
+        buffer.appendBytes("\u001B[;5H".toByteArray(Charsets.UTF_8))
+        assertEquals(0, buffer.currentCursorRow)
+        assertEquals(4, buffer.currentCursorCol)
+
+        // Colon subparameters in CSI coordinates stop at ':'
+        buffer.appendBytes("\u001B[3:9;4:2H".toByteArray(Charsets.UTF_8))
+        assertEquals(2, buffer.currentCursorRow)
+        assertEquals(3, buffer.currentCursorCol)
+
+        // Empty CSI H resets to (0, 0)
+        buffer.appendBytes("\u001B[H".toByteArray(Charsets.UTF_8))
+        assertEquals(0, buffer.currentCursorRow)
+        assertEquals(0, buffer.currentCursorCol)
+    }
+
+    @Test
+    fun `prepareTerminalLine separates backgrounds, box glyphs, and foreground text runs`() {
+        val buffer = AnsiTerminalBuffer(initialCols = 40, initialRows = 10)
+        val line = buffer.appendBytes("\u001B[32;44m─hi\u001B[0m".toByteArray(Charsets.UTF_8)).first()
+        val prepared = prepareTerminalLine(line, DefaultTerminalFgColor)
+
+        assertEquals(listOf(BgRectRun(0, 3, Color(0xFF58A6FF))), prepared.bgRuns)
+        assertEquals(listOf(BoxGlyphRun(0, '─', Color(0xFF3FB950))), prepared.boxGlyphs)
+        assertEquals(1, prepared.textRuns.size)
+        assertEquals(1, prepared.textRuns[0].startCol)
+        assertEquals("hi", prepared.textRuns[0].text.text)
+        assertTrue(prepared.textRuns[0].text.spanStyles.all { it.item.background == Color.Unspecified })
+        assertEquals(Color(0xFF3FB950), prepared.textRuns[0].text.spanStyles.first().item.color)
+    }
 }

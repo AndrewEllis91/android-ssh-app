@@ -1,12 +1,16 @@
 package com.minimal.pissh
 
 import com.jcraft.jsch.ChannelShell
+import com.jcraft.jsch.HostKey
+import com.jcraft.jsch.HostKeyRepository
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
+import com.jcraft.jsch.UserInfo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -20,8 +24,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.security.MessageDigest
+import java.util.Base64
 import java.util.Properties
 
 sealed interface AuthMethod {
@@ -32,6 +39,15 @@ sealed interface AuthMethod {
     ) : AuthMethod
 }
 
+data class HostKeyPrompt(
+    val host: String,
+    val port: Int,
+    val keyType: String,
+    val fingerprintSha256: String,
+    val isMismatch: Boolean,
+    val previousFingerprint: String? = null
+)
+
 data class SshConnectionConfig(
     val host: String,
     val port: Int = 22,
@@ -41,7 +57,11 @@ data class SshConnectionConfig(
     val initialCols: Int = 80,
     val initialRows: Int = 24,
     val initialWidthPx: Int = 0,
-    val initialHeightPx: Int = 0
+    val initialHeightPx: Int = 0,
+    val ptyType: String = "xterm-256color",
+    val serverAliveIntervalMs: Int = 30_000,
+    val knownHostsFile: File? = null,
+    val hostKeyVerifier: ((HostKeyPrompt) -> Boolean)? = null
 )
 
 class SshClient(
@@ -52,6 +72,9 @@ class SshClient(
 
     @Volatile
     private var session: Session? = null
+
+    @Volatile
+    private var pendingSession: Session? = null
 
     @Volatile
     private var channelShell: ChannelShell? = null
@@ -87,9 +110,84 @@ class SshClient(
                 jsch.removeAllIdentity()
 
                 val sessionConfig = Properties().apply {
-                    // Allow seamless LAN IP / Tailscale MagicDNS switching
-                    put("StrictHostKeyChecking", "no")
                     put("HashKnownHosts", "yes")
+                }
+
+                val knownHostsFile = config.knownHostsFile
+                val verifier = config.hostKeyVerifier
+                if (knownHostsFile != null && verifier != null) {
+                    knownHostsFile.parentFile?.mkdirs()
+                    if (!knownHostsFile.exists()) {
+                        knownHostsFile.createNewFile()
+                    }
+                    jsch.setKnownHosts(knownHostsFile.absolutePath)
+                    val baseRepo = jsch.hostKeyRepository
+                    sessionConfig["StrictHostKeyChecking"] = "yes"
+                    jsch.hostKeyRepository = object : HostKeyRepository {
+                        override fun check(host: String, key: ByteArray): Int {
+                            val status = baseRepo.check(host, key)
+                            if (status == HostKeyRepository.OK) {
+                                return HostKeyRepository.OK
+                            }
+                            val newHostKey = HostKey(host, key)
+                            val newFingerprint = formatSha256Fingerprint(key)
+                            val prevFingerprint = if (status == HostKeyRepository.CHANGED) {
+                                baseRepo.getHostKey(host, newHostKey.type)
+                                    ?.firstOrNull()
+                                    ?.let { existing ->
+                                        runCatching {
+                                            formatSha256Fingerprint(Base64.getDecoder().decode(existing.key))
+                                        }.getOrElse {
+                                            existing.getFingerPrint(jsch)
+                                        }
+                                    }
+                            } else {
+                                null
+                            }
+
+                            val accepted = verifier.invoke(
+                                HostKeyPrompt(
+                                    host = config.host.trim(),
+                                    port = config.port.coerceIn(1, 65535),
+                                    keyType = newHostKey.type,
+                                    fingerprintSha256 = newFingerprint,
+                                    isMismatch = status == HostKeyRepository.CHANGED,
+                                    previousFingerprint = prevFingerprint
+                                )
+                            )
+                            return if (accepted) {
+                                if (status == HostKeyRepository.CHANGED) {
+                                    runCatching { baseRepo.remove(host, newHostKey.type) }
+                                }
+                                runCatching { baseRepo.add(newHostKey, null) }
+                                HostKeyRepository.OK
+                            } else {
+                                status
+                            }
+                        }
+
+                        override fun add(hostkey: HostKey?, userinfo: UserInfo?) {
+                            baseRepo.add(hostkey, userinfo)
+                        }
+
+                        override fun remove(host: String?, type: String?) {
+                            baseRepo.remove(host, type)
+                        }
+
+                        override fun remove(host: String?, type: String?, key: ByteArray?) {
+                            baseRepo.remove(host, type, key)
+                        }
+
+                        override fun getKnownHostsRepositoryID(): String? = baseRepo.knownHostsRepositoryID
+
+                        override fun getHostKey(): Array<HostKey>? = baseRepo.hostKey
+
+                        override fun getHostKey(host: String?, type: String?): Array<HostKey>? =
+                            baseRepo.getHostKey(host, type)
+                    }
+                } else {
+                    // Allow seamless LAN IP / Tailscale MagicDNS switching when no verifier is supplied
+                    sessionConfig["StrictHostKeyChecking"] = "no"
                 }
 
                 when (val auth = config.authMethod) {
@@ -122,35 +220,42 @@ class SshClient(
                     if (config.authMethod is AuthMethod.Password) {
                         setPassword(config.authMethod.password)
                     }
-                    setServerAliveInterval(15_000)
+                    setServerAliveInterval(config.serverAliveIntervalMs.coerceIn(5_000, 300_000))
                     setServerAliveCountMax(3)
                     timeout = config.connectTimeoutMs
                 }
 
-                newSession.connect(config.connectTimeoutMs)
+                pendingSession = newSession
+                try {
+                    newSession.connect(config.connectTimeoutMs)
 
-                val shell = (newSession.openChannel("shell") as ChannelShell).apply {
-                    setPty(true)
-                    setPtyType("xterm-256color")
-                    setPtySize(
-                        config.initialCols.coerceAtLeast(20),
-                        config.initialRows.coerceAtLeast(5),
-                        config.initialWidthPx.coerceAtLeast(0),
-                        config.initialHeightPx.coerceAtLeast(0)
-                    )
+                    val shell = (newSession.openChannel("shell") as ChannelShell).apply {
+                        setPty(true)
+                        setPtyType(config.ptyType.ifBlank { "xterm-256color" })
+                        setPtySize(
+                            config.initialCols.coerceAtLeast(20),
+                            config.initialRows.coerceAtLeast(5),
+                            config.initialWidthPx.coerceAtLeast(0),
+                            config.initialHeightPx.coerceAtLeast(0)
+                        )
+                    }
+
+                    val inputStream = shell.inputStream
+                    val outStream = shell.outputStream
+
+                    shell.connect(config.connectTimeoutMs)
+
+                    session = newSession
+                    channelShell = shell
+                    outputStream = outStream
+                    _isConnected.value = true
+
+                    startStreamReader(inputStream)
+                } finally {
+                    if (pendingSession === newSession) {
+                        pendingSession = null
+                    }
                 }
-
-                val inputStream = shell.inputStream
-                val outStream = shell.outputStream
-
-                shell.connect(config.connectTimeoutMs)
-
-                session = newSession
-                channelShell = shell
-                outputStream = outStream
-                _isConnected.value = true
-
-                startStreamReader(inputStream)
             }.onFailure {
                 cleanupResources()
             }
@@ -247,26 +352,52 @@ class SshClient(
         return sendRaw(payload.toByteArray(Charsets.UTF_8))
     }
 
+    fun cancelPendingConnect() {
+        val pending = pendingSession
+        pendingSession = null
+        if (pending != null) {
+            ioScope.launch {
+                runCatching { pending.disconnect() }
+            }
+        }
+    }
+
     fun disconnect() {
         ioScope.launch {
             disconnectInternal()
         }
     }
 
+    fun close() {
+        val currentReader = readerJob
+        readerJob = null
+        currentReader?.cancel()
+        cleanupResources()
+        ioScope.cancel()
+    }
+
     private suspend fun disconnectInternal() {
         val currentReader = readerJob
         readerJob = null
-        currentReader?.cancelAndJoin()
+        // Close streams & sockets first so blocking inputStream.read() unblocks before cancelAndJoin()
         cleanupResources()
+        currentReader?.cancelAndJoin()
     }
 
     private fun cleanupResources() {
         _isConnected.value = false
+        runCatching { pendingSession?.disconnect() }
+        pendingSession = null
         runCatching { outputStream?.close() }
         outputStream = null
         runCatching { channelShell?.disconnect() }
         channelShell = null
         runCatching { session?.disconnect() }
         session = null
+    }
+
+    private fun formatSha256Fingerprint(key: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(key)
+        return "SHA256:" + Base64.getEncoder().withoutPadding().encodeToString(digest)
     }
 }

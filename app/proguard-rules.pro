@@ -11,8 +11,11 @@
 -keep class com.jcraft.jsch.** { *; }
 -dontwarn com.jcraft.jsch.**
 
-# BouncyCastle and optional providers
--keep class org.bouncycastle.** { *; }
+# BouncyCastle and optional providers (targeted packages used by JSch)
+-keep class org.bouncycastle.crypto.** { *; }
+-keep class org.bouncycastle.math.** { *; }
+-keep class org.bouncycastle.util.** { *; }
+-keep class org.bouncycastle.pqc.crypto.ntruprime.** { *; }
 -dontwarn org.bouncycastle.**
 -dontwarn com.sun.jna.**
 -dontwarn org.newsclub.net.unix.**

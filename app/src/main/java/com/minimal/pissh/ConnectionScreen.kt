@@ -30,29 +30,22 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowDropDown
-import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.SwapVert
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.outlined.Clear
 import androidx.compose.material.icons.outlined.Delete
-import androidx.compose.material.icons.outlined.Dns
-import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material.icons.outlined.Key
-import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.Warning
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -86,17 +79,21 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -104,6 +101,10 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 
 @Composable
 fun ConnectionScreen(
@@ -118,6 +119,8 @@ fun ConnectionScreen(
     onSaveProfile: () -> Unit,
     onConnect: () -> Unit,
     onConnectProfile: (Int) -> Unit = {},
+    onCancelConnect: () -> Unit = {},
+    onShowError: (String) -> Unit = {},
     onToggleKeepScreenOn: () -> Unit = {},
     onDismissSaveSuccess: () -> Unit = {}
 ) {
@@ -130,6 +133,8 @@ fun ConnectionScreen(
                 onUpdateProfile = onUpdateProfile,
                 onSaveProfile = onSaveProfile,
                 onConnect = onConnect,
+                onCancelConnect = onCancelConnect,
+                onShowError = onShowError,
                 onToggleKeepScreenOn = onToggleKeepScreenOn
             )
         } else {
@@ -138,6 +143,7 @@ fun ConnectionScreen(
                 onAddProfile = onAddProfile,
                 onEditProfile = onEditProfile,
                 onConnectProfile = onConnectProfile,
+                onCancelConnect = onCancelConnect,
                 onDeleteProfile = onDeleteProfile,
                 onMoveProfileUp = onMoveProfileUp,
                 onMoveProfileDown = onMoveProfileDown
@@ -157,6 +163,7 @@ fun ConnectionScreen(
             ),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
                 .imePadding()
                 .padding(bottom = 16.dp, start = 16.dp, end = 16.dp)
         ) {
@@ -179,6 +186,7 @@ private fun ConnectionListScreen(
     onAddProfile: () -> Unit,
     onEditProfile: (Int) -> Unit,
     onConnectProfile: (Int) -> Unit,
+    onCancelConnect: () -> Unit,
     onDeleteProfile: (Int) -> Unit,
     onMoveProfileUp: (Int) -> Unit,
     onMoveProfileDown: (Int) -> Unit
@@ -207,7 +215,7 @@ private fun ConnectionListScreen(
                             isReorderMode = !isReorderMode
                         }) {
                             Icon(
-                                imageVector = Icons.Default.SwapVert,
+                                imageVector = AppIcons.SwapVert,
                                 contentDescription = if (isReorderMode) "Exit Reorder Mode" else "Reorder Connections",
                                 tint = if (isReorderMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -303,7 +311,7 @@ private fun ConnectionListScreen(
                 }
             }
 
-            if (uiState.profiles.isEmpty()) {
+            if (uiState.profiles.isEmpty() && !uiState.isLoadingProfiles) {
                 item(key = "empty_state") {
                     ElevatedCard(
                         shape = RoundedCornerShape(24.dp),
@@ -328,7 +336,7 @@ private fun ConnectionListScreen(
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
-                                        imageVector = Icons.Outlined.Dns,
+                                        imageVector = AppIcons.Dns,
                                         contentDescription = null,
                                         tint = MaterialTheme.colorScheme.primary,
                                         modifier = Modifier.size(28.dp)
@@ -349,7 +357,7 @@ private fun ConnectionListScreen(
                         }
                     }
                 }
-            } else {
+            } else if (uiState.profiles.isNotEmpty()) {
                 itemsIndexed(
                     items = uiState.profiles,
                     key = { _, profile -> profile.id }
@@ -367,6 +375,7 @@ private fun ConnectionListScreen(
                         isAnyConnecting = isAnyConnecting,
                         onEdit = { onEditProfile(profile.id) },
                         onConnect = { onConnectProfile(profile.id) },
+                        onCancelConnect = onCancelConnect,
                         onMoveUp = { onMoveProfileUp(profile.id) },
                         onMoveDown = { onMoveProfileDown(profile.id) },
                         onDelete = { profilePendingDelete = profile }
@@ -435,6 +444,7 @@ private fun ConnectionListItemCard(
     isAnyConnecting: Boolean,
     onEdit: () -> Unit,
     onConnect: () -> Unit,
+    onCancelConnect: () -> Unit,
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit,
     onDelete: () -> Unit,
@@ -469,7 +479,7 @@ private fun ConnectionListItemCard(
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
-                            imageVector = Icons.Outlined.Dns,
+                            imageVector = AppIcons.Dns,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.onPrimaryContainer,
                             modifier = Modifier.size(22.dp)
@@ -511,7 +521,7 @@ private fun ConnectionListItemCard(
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Icon(
-                            imageVector = if (profile.authType == AuthType.KEY) Icons.Outlined.Key else Icons.Default.Lock,
+                            imageVector = if (profile.authType == AuthType.KEY) AppIcons.Key else Icons.Default.Lock,
                             contentDescription = null,
                             modifier = Modifier.size(12.dp),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
@@ -545,7 +555,7 @@ private fun ConnectionListItemCard(
                             text = { Text("Move Up") },
                             leadingIcon = {
                                 Icon(
-                                    Icons.Default.ArrowUpward,
+                                    AppIcons.ArrowUpward,
                                     contentDescription = null,
                                     modifier = Modifier.size(18.dp)
                                 )
@@ -561,7 +571,7 @@ private fun ConnectionListItemCard(
                             text = { Text("Move Down") },
                             leadingIcon = {
                                 Icon(
-                                    Icons.Default.ArrowDownward,
+                                    AppIcons.ArrowDownward,
                                     contentDescription = null,
                                     modifier = Modifier.size(18.dp)
                                 )
@@ -628,7 +638,7 @@ private fun ConnectionListItemCard(
                                 modifier = Modifier.height(34.dp)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.ArrowUpward,
+                                    imageVector = AppIcons.ArrowUpward,
                                     contentDescription = "Move Up",
                                     modifier = Modifier.size(16.dp)
                                 )
@@ -647,7 +657,7 @@ private fun ConnectionListItemCard(
                                 modifier = Modifier.height(34.dp)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.ArrowDownward,
+                                    imageVector = AppIcons.ArrowDownward,
                                     contentDescription = "Move Down",
                                     modifier = Modifier.size(16.dp)
                                 )
@@ -659,7 +669,7 @@ private fun ConnectionListItemCard(
                 }
             }
 
-            // Action Buttons: Edit and Connect
+            // Action Buttons: Edit and Connect / Cancel
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -693,13 +703,13 @@ private fun ConnectionListItemCard(
                 Button(
                     onClick = {
                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                        onConnect()
+                        if (isConnecting) onCancelConnect() else onConnect()
                     },
-                    enabled = !isAnyConnecting && profile.host.isNotBlank() && profile.username.isNotBlank(),
+                    enabled = isConnecting || (!isAnyConnecting && profile.host.isNotBlank() && profile.username.isNotBlank()),
                     shape = RoundedCornerShape(20.dp),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.primaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        containerColor = if (isConnecting) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = if (isConnecting) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onPrimaryContainer,
                         disabledContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
                         disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
                     ),
@@ -711,11 +721,11 @@ private fun ConnectionListItemCard(
                         CircularProgressIndicator(
                             modifier = Modifier.size(16.dp),
                             strokeWidth = 2.dp,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                            color = MaterialTheme.colorScheme.onErrorContainer
                         )
-                        Spacer(Modifier.width(6.dp))
+                        Spacer(Modifier.width(8.dp))
                         Text(
-                            text = "Connecting...",
+                            text = "Cancel",
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.Bold
                         )
@@ -765,16 +775,24 @@ private fun ConnectionEditorScreen(
     onUpdateProfile: ((HostProfile) -> HostProfile) -> Unit,
     onSaveProfile: () -> Unit,
     onConnect: () -> Unit,
+    onCancelConnect: () -> Unit,
+    onShowError: (String) -> Unit,
     onToggleKeepScreenOn: () -> Unit
 ) {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     val keyboardController = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
+    val coroutineScope = rememberCoroutineScope()
     val profile = uiState.activeProfile
     val isConnecting = uiState.connectionStatus == ConnectionStatus.CONNECTING
 
-    BackHandler(enabled = !isConnecting) {
-        onCancelEdit()
+    BackHandler(enabled = true) {
+        if (isConnecting) {
+            onCancelConnect()
+        } else {
+            onCancelEdit()
+        }
     }
 
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
@@ -785,16 +803,41 @@ private fun ConnectionEditorScreen(
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showEmulationMenu by remember { mutableStateOf(false) }
     var showDeleteConfirmDialog by remember { mutableStateOf(false) }
-    var selectedEmulation by remember { mutableStateOf("xterm-256color") }
+    val portError = portText.isNotEmpty() && (portText.toIntOrNull() !in 1..65535)
 
     val keyFilePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
-            runCatching {
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                    val content = stream.bufferedReader(Charsets.UTF_8).readText()
-                    onUpdateProfile { it.copy(privateKey = content) }
+            coroutineScope.launch {
+                val readResult = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val maxBytes = 65_536
+                        context.contentResolver.openInputStream(uri)?.use { stream ->
+                            val buf = ByteArray(4096)
+                            val out = ByteArrayOutputStream()
+                            var total = 0
+                            while (true) {
+                                val read = stream.read(buf)
+                                if (read <= 0) break
+                                total += read
+                                if (total > maxBytes) {
+                                    error("Key file is too large (max 64 KB).")
+                                }
+                                out.write(buf, 0, read)
+                            }
+                            out.toString(Charsets.UTF_8.name())
+                        } ?: error("Unable to open selected key file.")
+                    }
+                }
+                readResult.onSuccess { content ->
+                    if (content.isBlank()) {
+                        onShowError("Selected key file is empty.")
+                    } else {
+                        onUpdateProfile { it.copy(privateKey = content) }
+                    }
+                }.onFailure { err ->
+                    onShowError("Failed to import key: ${err.localizedMessage ?: err.javaClass.simpleName}")
                 }
             }
         }
@@ -819,46 +862,14 @@ private fun ConnectionEditorScreen(
                 },
                 navigationIcon = {
                     IconButton(
-                        onClick = onCancelEdit,
-                        enabled = !isConnecting
+                        onClick = {
+                            if (isConnecting) onCancelConnect() else onCancelEdit()
+                        }
                     ) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 },
                 actions = {
-                    val isSaved = !uiState.saveSuccessMessage.isNullOrBlank()
-                    TextButton(
-                        onClick = {
-                            keyboardController?.hide()
-                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            onSaveProfile()
-                        },
-                        enabled = !isConnecting
-                    ) {
-                        if (isSaved) {
-                            Icon(
-                                imageVector = Icons.Default.Check,
-                                contentDescription = null,
-                                tint = Color(0xFF4CAF50),
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text(
-                                text = "Saved",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = Color(0xFF4CAF50)
-                            )
-                        } else {
-                            Text(
-                                text = "Save",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                    }
-
                     Box {
                         IconButton(onClick = { showOverflowMenu = !showOverflowMenu }) {
                             Icon(Icons.Default.MoreVert, contentDescription = "Options")
@@ -868,16 +879,8 @@ private fun ConnectionEditorScreen(
                             onDismissRequest = { showOverflowMenu = false }
                         ) {
                             DropdownMenuItem(
-                                text = { Text("Save Profile") },
-                                onClick = {
-                                    showOverflowMenu = false
-                                    keyboardController?.hide()
-                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    onSaveProfile()
-                                }
-                            )
-                            DropdownMenuItem(
                                 text = { Text("Clear Host & Port") },
+                                enabled = !isConnecting,
                                 onClick = {
                                     showOverflowMenu = false
                                     portText = "22"
@@ -892,6 +895,7 @@ private fun ConnectionEditorScreen(
                                             color = MaterialTheme.colorScheme.error
                                         )
                                     },
+                                    enabled = !isConnecting,
                                     leadingIcon = {
                                         Icon(
                                             Icons.Outlined.Delete,
@@ -932,21 +936,37 @@ private fun ConnectionEditorScreen(
                     val isSaved = !uiState.saveSuccessMessage.isNullOrBlank()
                     OutlinedButton(
                         onClick = {
-                            keyboardController?.hide()
-                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            onSaveProfile()
+                            if (isConnecting) {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onCancelConnect()
+                            } else {
+                                keyboardController?.hide()
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onSaveProfile()
+                            }
                         },
-                        enabled = !isConnecting,
+                        enabled = isConnecting || !portError,
                         shape = RoundedCornerShape(28.dp),
                         border = BorderStroke(
                             1.dp,
-                            if (isSaved) Color(0xFF4CAF50) else MaterialTheme.colorScheme.outline
+                            when {
+                                isConnecting -> MaterialTheme.colorScheme.error
+                                isSaved -> Color(0xFF4CAF50)
+                                else -> MaterialTheme.colorScheme.outline
+                            }
                         ),
                         modifier = Modifier
                             .weight(0.40f)
                             .height(56.dp)
                     ) {
-                        if (isSaved) {
+                        if (isConnecting) {
+                            Text(
+                                text = "Cancel",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        } else if (isSaved) {
                             Icon(
                                 imageVector = Icons.Default.Check,
                                 contentDescription = null,
@@ -971,10 +991,11 @@ private fun ConnectionEditorScreen(
 
                     Button(
                         onClick = {
+                            keyboardController?.hide()
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                             onConnect()
                         },
-                        enabled = !isConnecting && profile.host.isNotBlank() && profile.username.isNotBlank(),
+                        enabled = !isConnecting && !portError && profile.host.isNotBlank() && profile.username.isNotBlank(),
                         shape = RoundedCornerShape(28.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = MaterialTheme.colorScheme.primaryContainer,
@@ -1064,6 +1085,10 @@ private fun ConnectionEditorScreen(
                         label = "Connection Name",
                         placeholder = "e.g. Home Raspberry Pi",
                         enabled = !isConnecting,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                        keyboardActions = KeyboardActions(
+                            onNext = { focusManager.moveFocus(FocusDirection.Down) }
+                        ),
                         modifier = Modifier.fillMaxWidth()
                     )
 
@@ -1081,7 +1106,11 @@ private fun ConnectionEditorScreen(
                             keyboardOptions = KeyboardOptions(
                                 capitalization = KeyboardCapitalization.None,
                                 autoCorrect = false,
-                                keyboardType = KeyboardType.Uri
+                                keyboardType = KeyboardType.Uri,
+                                imeAction = ImeAction.Next
+                            ),
+                            keyboardActions = KeyboardActions(
+                                onNext = { focusManager.moveFocus(FocusDirection.Next) }
                             ),
                             modifier = Modifier.weight(0.72f)
                         )
@@ -1103,8 +1132,16 @@ private fun ConnectionEditorScreen(
                             label = "Port",
                             placeholder = "22",
                             isMonospace = true,
+                            isError = portError,
+                            supportingText = if (portError) "1–65535" else null,
                             enabled = !isConnecting,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Number,
+                                imeAction = ImeAction.Next
+                            ),
+                            keyboardActions = KeyboardActions(
+                                onNext = { focusManager.moveFocus(FocusDirection.Down) }
+                            ),
                             modifier = Modifier.weight(0.28f)
                         )
                     }
@@ -1188,7 +1225,11 @@ private fun ConnectionEditorScreen(
                         keyboardOptions = KeyboardOptions(
                             capitalization = KeyboardCapitalization.None,
                             autoCorrect = false,
-                            keyboardType = KeyboardType.Ascii
+                            keyboardType = KeyboardType.Ascii,
+                            imeAction = ImeAction.Next
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onNext = { focusManager.moveFocus(FocusDirection.Down) }
                         ),
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -1203,6 +1244,15 @@ private fun ConnectionEditorScreen(
                             passwordVisible = showPassword,
                             onTogglePasswordVisibility = { showPassword = !showPassword },
                             enabled = !isConnecting,
+                            keyboardOptions = KeyboardOptions(
+                                capitalization = KeyboardCapitalization.None,
+                                autoCorrect = false,
+                                keyboardType = KeyboardType.Password,
+                                imeAction = ImeAction.Done
+                            ),
+                            keyboardActions = KeyboardActions(
+                                onDone = { keyboardController?.hide() }
+                            ),
                             modifier = Modifier.fillMaxWidth()
                         )
                     } else {
@@ -1217,7 +1267,7 @@ private fun ConnectionEditorScreen(
                                 .height(50.dp),
                             shape = RoundedCornerShape(20.dp)
                         ) {
-                            Icon(Icons.Outlined.Key, contentDescription = null, Modifier.size(18.dp))
+                            Icon(AppIcons.Key, contentDescription = null, Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
                             Text(
                                 text = if (profile.privateKey.isNotBlank()) {
@@ -1268,6 +1318,15 @@ private fun ConnectionEditorScreen(
                             passwordVisible = showPassphrase,
                             onTogglePasswordVisibility = { showPassphrase = !showPassphrase },
                             enabled = !isConnecting,
+                            keyboardOptions = KeyboardOptions(
+                                capitalization = KeyboardCapitalization.None,
+                                autoCorrect = false,
+                                keyboardType = KeyboardType.Password,
+                                imeAction = ImeAction.Done
+                            ),
+                            keyboardActions = KeyboardActions(
+                                onDone = { keyboardController?.hide() }
+                            ),
                             modifier = Modifier.fillMaxWidth()
                         )
                     }
@@ -1300,12 +1359,12 @@ private fun ConnectionEditorScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Keep Alive",
+                                text = "Keep Screen On",
                                 style = MaterialTheme.typography.bodyLarge,
                                 fontWeight = FontWeight.Medium
                             )
                             Text(
-                                text = "Maintains terminal session when app is minimized",
+                                text = "Prevents the screen from turning off during an active terminal session",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -1329,7 +1388,7 @@ private fun ConnectionEditorScreen(
                             color = MaterialTheme.colorScheme.surfaceContainerHighest,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable { showEmulationMenu = true }
+                                .clickable(enabled = !isConnecting) { showEmulationMenu = true }
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
@@ -1342,13 +1401,13 @@ private fun ConnectionEditorScreen(
                                     modifier = Modifier.weight(1f)
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Outlined.Terminal,
+                                        imageVector = AppIcons.Terminal,
                                         contentDescription = null,
                                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.size(18.dp)
                                     )
                                     Text(
-                                        text = "Terminal emulation ($selectedEmulation)",
+                                        text = "Terminal emulation (${profile.terminalType})",
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = MaterialTheme.colorScheme.onSurface,
                                         maxLines = 1,
@@ -1371,7 +1430,7 @@ private fun ConnectionEditorScreen(
                                 DropdownMenuItem(
                                     text = { Text(emu) },
                                     onClick = {
-                                        selectedEmulation = emu
+                                        onUpdateProfile { it.copy(terminalType = emu) }
                                         showEmulationMenu = false
                                     }
                                 )
@@ -1570,7 +1629,10 @@ private fun MaterialYouPillTextField(
     isPassword: Boolean = false,
     passwordVisible: Boolean = false,
     onTogglePasswordVisibility: (() -> Unit)? = null,
+    isError: Boolean = false,
+    supportingText: String? = null,
     keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+    keyboardActions: KeyboardActions = KeyboardActions.Default,
     enabled: Boolean = true,
     modifier: Modifier = Modifier
 ) {
@@ -1579,6 +1641,8 @@ private fun MaterialYouPillTextField(
         onValueChange = onValueChange,
         label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         placeholder = placeholder?.let { { Text(it, maxLines = 1, overflow = TextOverflow.Ellipsis) } },
+        supportingText = supportingText?.let { { Text(it) } },
+        isError = isError,
         singleLine = true,
         enabled = enabled,
         shape = RoundedCornerShape(20.dp),
@@ -1596,13 +1660,14 @@ private fun MaterialYouPillTextField(
             {
                 IconButton(onClick = onTogglePasswordVisibility, enabled = enabled) {
                     Icon(
-                        imageVector = if (passwordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                        imageVector = if (passwordVisible) AppIcons.VisibilityOff else AppIcons.Visibility,
                         contentDescription = if (passwordVisible) "Hide password" else "Show password"
                     )
                 }
             }
         } else null,
         keyboardOptions = keyboardOptions,
+        keyboardActions = keyboardActions,
         colors = TextFieldDefaults.colors(
             focusedIndicatorColor = Color.Transparent,
             unfocusedIndicatorColor = Color.Transparent,
@@ -1611,6 +1676,7 @@ private fun MaterialYouPillTextField(
             focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
             unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
             disabledContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.5f),
+            errorContainerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f),
             focusedTextColor = MaterialTheme.colorScheme.onSurface,
             unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
             focusedLabelColor = MaterialTheme.colorScheme.primary,

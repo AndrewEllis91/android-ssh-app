@@ -171,7 +171,7 @@ class SshForegroundService : Service() {
 
     override fun onDestroy() {
         releaseWakeLock()
-        sshClient.disconnect()
+        sshClient.close()
         serviceScope.cancel()
         super.onDestroy()
     }

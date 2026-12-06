@@ -16,6 +16,8 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -24,6 +26,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.CodingErrorAction
@@ -47,7 +52,8 @@ data class HostProfile(
     val authType: AuthType = AuthType.KEY,
     val password: String = "",
     val privateKey: String = "",
-    val passphrase: String = ""
+    val passphrase: String = "",
+    val terminalType: String = "xterm-256color"
 )
 
 enum class ConnectionStatus {
@@ -58,14 +64,17 @@ enum class ConnectionStatus {
 
 data class TerminalUiState(
     val profiles: List<HostProfile> = emptyList(),
+    val isLoadingProfiles: Boolean = false,
     val selectedProfileIndex: Int = 0,
     val isEditorOpen: Boolean = false,
     val isCreatingNewProfile: Boolean = false,
     val editingProfile: HostProfile? = null,
     val connectingProfileId: Int? = null,
     val connectionStatus: ConnectionStatus = ConnectionStatus.DISCONNECTED,
+    val isTerminalOpen: Boolean = false,
     val statusMessage: String? = null,
     val errorMessage: String? = null,
+    val disconnectBannerMessage: String? = null,
     val saveSuccessMessage: String? = null,
     val terminalLines: List<AnnotatedString> = listOf(AnnotatedString("")),
     val cursorRow: Int = 0,
@@ -73,13 +82,15 @@ data class TerminalUiState(
     val cursorVisible: Boolean = true,
     val fontSizeSp: Float = 12f,
     val ctrlLatched: Boolean = false,
+    val altLatched: Boolean = false,
     val keepScreenOn: Boolean = false,
     val ptyCols: Int = 80,
     val ptyRows: Int = 24,
     val ptyWidthPx: Int = 0,
     val ptyHeightPx: Int = 0,
     val viewportTop: Int = 0,
-    val isInAltScreen: Boolean = false
+    val isInAltScreen: Boolean = false,
+    val pendingHostKeyPrompt: HostKeyPrompt? = null
 ) {
     val activeProfile: HostProfile
         get() = editingProfile ?: profiles.getOrElse(selectedProfileIndex) {
@@ -88,7 +99,7 @@ data class TerminalUiState(
 }
 
 /**
- * Hardware-backed AES-GCM helper using AndroidKeyStore with 0 KB external library overhead.
+ * Hardware-backed AES-GCM helper using AndroidKeyStore with in-memory key caching.
  */
 object KeyStoreCrypto {
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
@@ -96,40 +107,66 @@ object KeyStoreCrypto {
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
     private const val ENCRYPTED_PREFIX = "enc:v1:"
 
+    @Volatile
+    private var cachedSecretKey: SecretKey? = null
+
     fun encrypt(plainText: String): String {
         if (plainText.isEmpty()) return ""
+        val firstAttempt = runCatching {
+            encryptWithKey(plainText, getOrCreateSecretKey(forceReload = false))
+        }
+        if (firstAttempt.isSuccess) return firstAttempt.getOrThrow()
         return runCatching {
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey())
-            val iv = cipher.iv
-            val encrypted = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
-            val combined = ByteArray(1 + iv.size + encrypted.size)
-            combined[0] = iv.size.toByte()
-            System.arraycopy(iv, 0, combined, 1, iv.size)
-            System.arraycopy(encrypted, 0, combined, 1 + iv.size, encrypted.size)
-            ENCRYPTED_PREFIX + Base64.encodeToString(combined, Base64.NO_WRAP)
-        }.getOrDefault(plainText)
+            encryptWithKey(plainText, getOrCreateSecretKey(forceReload = true))
+        }.getOrElse { error ->
+            throw SecurityException("Unable to encrypt credential with AndroidKeyStore", error)
+        }
     }
 
     fun decrypt(cipherText: String): String {
         if (cipherText.isEmpty()) return ""
         if (!cipherText.startsWith(ENCRYPTED_PREFIX)) return cipherText
         val rawBase64 = cipherText.removePrefix(ENCRYPTED_PREFIX)
+        val firstAttempt = runCatching {
+            decryptWithKey(rawBase64, getOrCreateSecretKey(forceReload = false))
+        }
+        if (firstAttempt.isSuccess) return firstAttempt.getOrThrow()
         return runCatching {
-            val combined = Base64.decode(rawBase64, Base64.NO_WRAP)
-            val ivSize = combined[0].toInt() and 0xFF
-            val iv = combined.copyOfRange(1, 1 + ivSize)
-            val payload = combined.copyOfRange(1 + ivSize, combined.size)
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.DECRYPT_MODE, getOrCreateSecretKey(), GCMParameterSpec(128, iv))
-            String(cipher.doFinal(payload), Charsets.UTF_8)
+            decryptWithKey(rawBase64, getOrCreateSecretKey(forceReload = true))
         }.getOrDefault("")
     }
 
-    private fun getOrCreateSecretKey(): SecretKey {
+    private fun encryptWithKey(plainText: String, key: SecretKey): String {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        val iv = cipher.iv
+        val encrypted = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
+        val combined = ByteArray(1 + iv.size + encrypted.size)
+        combined[0] = iv.size.toByte()
+        System.arraycopy(iv, 0, combined, 1, iv.size)
+        System.arraycopy(encrypted, 0, combined, 1 + iv.size, encrypted.size)
+        return ENCRYPTED_PREFIX + Base64.encodeToString(combined, Base64.NO_WRAP)
+    }
+
+    private fun decryptWithKey(rawBase64: String, key: SecretKey): String {
+        val combined = Base64.decode(rawBase64, Base64.NO_WRAP)
+        val ivSize = combined[0].toInt() and 0xFF
+        val iv = combined.copyOfRange(1, 1 + ivSize)
+        val payload = combined.copyOfRange(1 + ivSize, combined.size)
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+        return String(cipher.doFinal(payload), Charsets.UTF_8)
+    }
+
+    @Synchronized
+    private fun getOrCreateSecretKey(forceReload: Boolean): SecretKey {
+        if (!forceReload) {
+            cachedSecretKey?.let { return it }
+        }
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val existing = keyStore.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry
         if (existing != null) {
+            cachedSecretKey = existing.secretKey
             return existing.secretKey
         }
         val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
@@ -142,7 +179,7 @@ object KeyStoreCrypto {
             .setKeySize(256)
             .build()
         keyGenerator.init(spec)
-        return keyGenerator.generateKey()
+        return keyGenerator.generateKey().also { cachedSecretKey = it }
     }
 }
 
@@ -170,6 +207,8 @@ data class AnsiStyle(
     val inverse: Boolean = false,
     val strikethrough: Boolean = false
 )
+
+val DefaultAnsiStyle = AnsiStyle()
 
 class TerminalLine(
     val chars: StringBuilder = StringBuilder(128),
@@ -225,10 +264,11 @@ class AnsiTerminalBuffer(
         .onUnmappableCharacter(CodingErrorAction.REPLACE)
 
     private var leftoverBytes = ByteArray(0)
+    private var decodeCharBuffer = CharBuffer.allocate(4096)
     private var state = ParserState.NORMAL
     private val csiParams = StringBuilder(256)
 
-    private val lines = ArrayList<TerminalLine>(maxLines).apply {
+    private val lines = ArrayDeque<TerminalLine>(maxLines).apply {
         add(TerminalLine())
     }
     private var cols = initialCols.coerceIn(20, 500)
@@ -249,11 +289,11 @@ class AnsiTerminalBuffer(
     private var bracketedPasteMode = false
     private var savedCursorRow = 0
     private var savedCursorCol = 0
-    private var savedStyle = AnsiStyle()
+    private var savedStyle = DefaultAnsiStyle
     private var savedOriginMode = false
     private var savedAutoWrapMode = true
     private var savedPendingWrap = false
-    private var currentStyle = AnsiStyle()
+    private var currentStyle = DefaultAnsiStyle
     private var lastGraphicCodePoint: Int? = null
     private var oscKind: Char = ']'
     private val oscBuffer = StringBuilder(256)
@@ -266,11 +306,11 @@ class AnsiTerminalBuffer(
     private var mainViewportTop = 0
     private var mainSavedCursorRow = 0
     private var mainSavedCursorCol = 0
-    private var mainSavedStyle = AnsiStyle()
+    private var mainSavedStyle = DefaultAnsiStyle
     private var mainSavedOriginMode = false
     private var mainSavedAutoWrapMode = true
     private var mainSavedPendingWrap = false
-    private var mainStyle = AnsiStyle()
+    private var mainStyle = DefaultAnsiStyle
     private var mainOriginMode = false
     private var mainAutoWrapMode = true
     private var mainPendingWrap = false
@@ -335,7 +375,7 @@ class AnsiTerminalBuffer(
         } else {
             viewportTop = 0
             while (lines.size > rows) {
-                lines.removeAt(lines.size - 1)
+                lines.removeLast()
             }
             cursorRow = cursorRow.coerceIn(0, rows - 1)
         }
@@ -359,13 +399,13 @@ class AnsiTerminalBuffer(
     private fun trimScrollbackIfNeeded() {
         if (inAltScreen) {
             while (lines.size > rows) {
-                lines.removeAt(lines.size - 1)
+                lines.removeLast()
             }
             cursorRow = cursorRow.coerceIn(0, (rows - 1).coerceAtLeast(0))
             return
         }
         while (lines.size > maxLines) {
-            lines.removeAt(0)
+            lines.removeFirst()
             cursorRow = (cursorRow - 1).coerceAtLeast(0)
             viewportTop = (viewportTop - 1).coerceAtLeast(0)
         }
@@ -385,9 +425,14 @@ class AnsiTerminalBuffer(
         }
 
         val byteBuffer = ByteBuffer.wrap(combined)
-        val charBuffer = CharBuffer.allocate(combined.size * 2)
-        utf8Decoder.decode(byteBuffer, charBuffer, false)
-        charBuffer.flip()
+        val neededChars = combined.size * 2
+        if (decodeCharBuffer.capacity() < neededChars) {
+            decodeCharBuffer = CharBuffer.allocate(neededChars)
+        } else {
+            decodeCharBuffer.clear()
+        }
+        utf8Decoder.decode(byteBuffer, decodeCharBuffer, false)
+        decodeCharBuffer.flip()
 
         leftoverBytes = if (byteBuffer.hasRemaining()) {
             ByteArray(byteBuffer.remaining()).also { byteBuffer.get(it) }
@@ -395,7 +440,7 @@ class AnsiTerminalBuffer(
             ByteArray(0)
         }
 
-        processChars(charBuffer)
+        processChars(decodeCharBuffer)
         return synchronizedOutput
     }
 
@@ -432,7 +477,7 @@ class AnsiTerminalBuffer(
         bracketedPasteMode = false
         savedCursorRow = 0
         savedCursorCol = 0
-        savedStyle = AnsiStyle()
+        savedStyle = DefaultAnsiStyle
         savedOriginMode = false
         savedAutoWrapMode = true
         savedPendingWrap = false
@@ -441,21 +486,22 @@ class AnsiTerminalBuffer(
         mainViewportTop = 0
         mainSavedCursorRow = 0
         mainSavedCursorCol = 0
-        mainSavedStyle = AnsiStyle()
+        mainSavedStyle = DefaultAnsiStyle
         mainSavedOriginMode = false
         mainSavedAutoWrapMode = true
         mainSavedPendingWrap = false
         mainOriginMode = false
         mainAutoWrapMode = true
         mainPendingWrap = false
-        mainStyle = AnsiStyle()
-        currentStyle = AnsiStyle()
+        mainStyle = DefaultAnsiStyle
+        currentStyle = DefaultAnsiStyle
         lastGraphicCodePoint = null
         oscKind = ']'
         oscBuffer.setLength(0)
         state = ParserState.NORMAL
         csiParams.setLength(0)
         leftoverBytes = ByteArray(0)
+        decodeCharBuffer.clear()
         utf8Decoder.reset()
         return snapshot()
     }
@@ -640,19 +686,19 @@ class AnsiTerminalBuffer(
         val existing = line.chars[col]
         if (existing == WIDE_CHAR_PAD || Character.isLowSurrogate(existing)) {
             line.chars.setCharAt(col, ' ')
-            if (col < line.styles.size) line.styles[col] = AnsiStyle()
+            if (col < line.styles.size) line.styles[col] = DefaultAnsiStyle
             if (col - 1 >= 0) {
                 line.chars.setCharAt(col - 1, ' ')
-                if (col - 1 < line.styles.size) line.styles[col - 1] = AnsiStyle()
+                if (col - 1 < line.styles.size) line.styles[col - 1] = DefaultAnsiStyle
             }
         } else if (Character.isHighSurrogate(existing) ||
             (col + 1 < line.chars.length && line.chars[col + 1] == WIDE_CHAR_PAD)
         ) {
             line.chars.setCharAt(col, ' ')
-            if (col < line.styles.size) line.styles[col] = AnsiStyle()
+            if (col < line.styles.size) line.styles[col] = DefaultAnsiStyle
             if (col + 1 < line.chars.length) {
                 line.chars.setCharAt(col + 1, ' ')
-                if (col + 1 < line.styles.size) line.styles[col + 1] = AnsiStyle()
+                if (col + 1 < line.styles.size) line.styles[col + 1] = DefaultAnsiStyle
             }
         }
     }
@@ -676,7 +722,7 @@ class AnsiTerminalBuffer(
                 clearWideCharOverlap(prevLine, cols - 1)
                 prevLine.chars.setCharAt(cols - 1, ' ')
                 if (cols - 1 < prevLine.styles.size) {
-                    prevLine.styles[cols - 1] = AnsiStyle()
+                    prevLine.styles[cols - 1] = DefaultAnsiStyle
                 }
             }
             advanceLineFeed()
@@ -693,7 +739,7 @@ class AnsiTerminalBuffer(
 
         while (line.chars.length < writeCol) {
             line.chars.append(' ')
-            line.styles.add(AnsiStyle())
+            line.styles.add(DefaultAnsiStyle)
         }
 
         clearWideCharOverlap(line, writeCol)
@@ -707,7 +753,7 @@ class AnsiTerminalBuffer(
                 val low = Character.lowSurrogate(codePoint)
                 while (line.chars.length < writeCol + 2) {
                     line.chars.append(' ')
-                    line.styles.add(AnsiStyle())
+                    line.styles.add(DefaultAnsiStyle)
                 }
                 line.chars.setCharAt(writeCol, high)
                 line.styles[writeCol] = currentStyle
@@ -965,11 +1011,54 @@ class AnsiTerminalBuffer(
 
     private fun parseCsiParam(paramStr: String, index: Int, default: Int): Int {
         if (paramStr.isEmpty()) return default
-        val parts = paramStr.split(';')
-        val raw = parts.getOrNull(index) ?: return default
-        if (raw.isEmpty()) return default
-        val sub = raw.substringBefore(':')
-        return sub.toIntOrNull() ?: default
+        val len = paramStr.length
+        var pos = 0
+        var partIdx = 0
+        while (partIdx < index) {
+            val semi = paramStr.indexOf(';', pos)
+            if (semi < 0) return default
+            pos = semi + 1
+            partIdx++
+        }
+        if (pos >= len) return default
+        val ch0 = paramStr[pos]
+        if (ch0 == ';' || ch0 == ':') return default
+        var acc = 0L
+        var sawDigit = false
+        var i = pos
+        while (i < len) {
+            val c = paramStr[i]
+            if (c == ';' || c == ':') break
+            if (c !in '0'..'9') return default
+            sawDigit = true
+            acc = acc * 10 + (c - '0')
+            if (acc > Int.MAX_VALUE) return default
+            i++
+        }
+        return if (sawDigit) acc.toInt() else default
+    }
+
+    private inline fun forEachCsiPart(paramStr: String, action: (start: Int, end: Int) -> Unit) {
+        var start = 0
+        val len = paramStr.length
+        while (start <= len) {
+            var end = start
+            while (end < len && paramStr[end] != ';') end++
+            action(start, end)
+            start = end + 1
+        }
+    }
+
+    private fun parseDecimalRange(str: String, start: Int, end: Int): Int? {
+        if (start >= end) return null
+        var acc = 0L
+        for (i in start until end) {
+            val c = str[i]
+            if (c !in '0'..'9') return null
+            acc = acc * 10 + (c - '0')
+            if (acc > Int.MAX_VALUE) return null
+        }
+        return acc.toInt()
     }
 
     private fun handleCsiChar(ch: Char) {
@@ -1122,14 +1211,14 @@ class AnsiTerminalBuffer(
                                             }
                                         }
                                         while (lines.size > viewportTop + rows) {
-                                            lines.removeAt(lines.size - 1)
+                                            lines.removeLast()
                                         }
                                     } else if (inAltScreen) {
                                         lines.clear()
                                         lines.add(TerminalLine())
                                     } else {
                                         while (lines.size > viewportTop) {
-                                            lines.removeAt(lines.size - 1)
+                                            lines.removeLast()
                                         }
                                         if (lines.size <= viewportTop) {
                                             lines.add(TerminalLine())
@@ -1142,7 +1231,7 @@ class AnsiTerminalBuffer(
                                     if (!inAltScreen && viewportTop > 0) {
                                         val toRemove = viewportTop.coerceAtMost(lines.size)
                                         repeat(toRemove) {
-                                            lines.removeAt(0)
+                                            lines.removeFirst()
                                         }
                                         cursorRow = (cursorRow - toRemove).coerceAtLeast(0)
                                         viewportTop = (viewportTop - toRemove).coerceAtLeast(0)
@@ -1154,7 +1243,7 @@ class AnsiTerminalBuffer(
                                 1 -> {
                                     // Erase from start of screen (viewportTop) up to cursor inclusive
                                     val bg = currentStyle.background
-                                    val bceStyle = AnsiStyle(background = bg)
+                                    val bceStyle = if (bg == Color.Unspecified) DefaultAnsiStyle else AnsiStyle(background = bg)
                                     for (r in viewportTop until cursorRow.coerceAtMost(lines.size)) {
                                         val rLine = lines[r]
                                         rLine.markDirty()
@@ -1177,7 +1266,7 @@ class AnsiTerminalBuffer(
                                             val limit = (cursorCol + 1).coerceAtMost(cols)
                                             while (line.chars.length < limit) {
                                                 line.chars.append(' ')
-                                                line.styles.add(AnsiStyle())
+                                                line.styles.add(DefaultAnsiStyle)
                                             }
                                             for (c in 0 until limit) {
                                                 line.chars.setCharAt(c, ' ')
@@ -1206,7 +1295,7 @@ class AnsiTerminalBuffer(
                                         }
                                         while (line.chars.length < cols) {
                                             line.chars.append(' ')
-                                            line.styles.add(AnsiStyle())
+                                            line.styles.add(DefaultAnsiStyle)
                                         }
                                         val bceStyle = AnsiStyle(background = bg)
                                         for (c in startCol until cols) {
@@ -1224,7 +1313,7 @@ class AnsiTerminalBuffer(
                                             }
                                         }
                                         while (lines.size > viewportTop + rows) {
-                                            lines.removeAt(lines.size - 1)
+                                            lines.removeLast()
                                         }
                                     } else if (cursorRow < lines.size) {
                                         val line = lines[cursorRow]
@@ -1237,7 +1326,7 @@ class AnsiTerminalBuffer(
                                             }
                                         }
                                         while (lines.size > cursorRow + 1) {
-                                            lines.removeAt(lines.size - 1)
+                                            lines.removeLast()
                                         }
                                     }
                                 }
@@ -1250,7 +1339,7 @@ class AnsiTerminalBuffer(
                             if (cursorRow < lines.size || bg != Color.Unspecified) {
                                 val line = getOrCreateLine(cursorRow)
                                 line.markDirty()
-                                val bceStyle = AnsiStyle(background = bg)
+                                val bceStyle = if (bg == Color.Unspecified) DefaultAnsiStyle else AnsiStyle(background = bg)
                                 when (mode) {
                                     0 -> {
                                         if (cursorCol < line.chars.length) {
@@ -1260,7 +1349,7 @@ class AnsiTerminalBuffer(
                                             val startCol = cursorCol.coerceIn(0, cols)
                                             while (line.chars.length < cols) {
                                                 line.chars.append(' ')
-                                                line.styles.add(AnsiStyle())
+                                                line.styles.add(DefaultAnsiStyle)
                                             }
                                             for (c in startCol until cols) {
                                                 line.chars.setCharAt(c, ' ')
@@ -1281,7 +1370,7 @@ class AnsiTerminalBuffer(
                                             val limit = (cursorCol + 1).coerceAtMost(cols)
                                             while (line.chars.length < limit) {
                                                 line.chars.append(' ')
-                                                line.styles.add(AnsiStyle())
+                                                line.styles.add(DefaultAnsiStyle)
                                             }
                                             for (col in 0 until limit) {
                                                 line.chars.setCharAt(col, ' ')
@@ -1321,9 +1410,13 @@ class AnsiTerminalBuffer(
                                 clearWideCharOverlap(line, cursorCol)
                                 while (line.chars.length < cursorCol) {
                                     line.chars.append(' ')
-                                    line.styles.add(AnsiStyle())
+                                    line.styles.add(DefaultAnsiStyle)
                                 }
-                                val blankStyle = AnsiStyle(background = currentStyle.background)
+                                val blankStyle = if (currentStyle.background == Color.Unspecified) {
+                                    DefaultAnsiStyle
+                                } else {
+                                    AnsiStyle(background = currentStyle.background)
+                                }
                                 repeat(count) {
                                     line.chars.insert(cursorCol, ' ')
                                     line.styles.add(cursorCol, blankStyle)
@@ -1372,9 +1465,13 @@ class AnsiTerminalBuffer(
                             }
                             while (line.chars.length < endCol) {
                                 line.chars.append(' ')
-                                line.styles.add(AnsiStyle())
+                                line.styles.add(DefaultAnsiStyle)
                             }
-                            val blankStyle = AnsiStyle(background = currentStyle.background)
+                            val blankStyle = if (currentStyle.background == Color.Unspecified) {
+                                DefaultAnsiStyle
+                            } else {
+                                AnsiStyle(background = currentStyle.background)
+                            }
                             for (c in cursorCol until endCol) {
                                 line.chars.setCharAt(c, ' ')
                                 line.styles[c] = blankStyle
@@ -1455,8 +1552,8 @@ class AnsiTerminalBuffer(
                         }
                         'h', 'l' -> {
                             val enabled = (ch == 'h')
-                            for (mode in paramStr.split(';')) {
-                                if (mode == "20") {
+                            forEachCsiPart(paramStr) { start, end ->
+                                if (parseDecimalRange(paramStr, start, end) == 20) {
                                     lineFeedMode = enabled
                                 }
                             }
@@ -1491,35 +1588,35 @@ class AnsiTerminalBuffer(
                     when (ch) {
                         'h', 'l' -> {
                             val enabled = (ch == 'h')
-                            for (mode in paramStr.split(';')) {
-                                when (mode) {
-                                    "1" -> applicationCursorKeys = enabled
-                                    "6" -> {
+                            forEachCsiPart(paramStr) { start, end ->
+                                when (parseDecimalRange(paramStr, start, end)) {
+                                    1 -> applicationCursorKeys = enabled
+                                    6 -> {
                                         originMode = enabled
                                         pendingWrap = false
                                         cursorRow = viewportTop + if (originMode) scrollTop else 0
                                         getOrCreateLine(cursorRow)
                                         cursorCol = 0
                                     }
-                                    "7" -> autoWrapMode = enabled
-                                    "25" -> cursorVisible = enabled
-                                    "47" -> {
+                                    7 -> autoWrapMode = enabled
+                                    25 -> cursorVisible = enabled
+                                    47 -> {
                                         if (enabled) enterAltScreen(saveCursor = false, clearAlt = false)
                                         else exitAltScreen(restoreCursor = false)
                                     }
-                                    "1047" -> {
+                                    1047 -> {
                                         if (enabled) enterAltScreen(saveCursor = false, clearAlt = true)
                                         else exitAltScreen(restoreCursor = false)
                                     }
-                                    "1048" -> {
+                                    1048 -> {
                                         if (enabled) saveCursorState() else restoreCursorState()
                                     }
-                                    "1049" -> {
+                                    1049 -> {
                                         if (enabled) enterAltScreen(saveCursor = true, clearAlt = true)
                                         else exitAltScreen(restoreCursor = true)
                                     }
-                                    "2004" -> bracketedPasteMode = enabled
-                                    "2026" -> synchronizedOutput = enabled
+                                    2004 -> bracketedPasteMode = enabled
+                                    2026 -> synchronizedOutput = enabled
                                 }
                             }
                         }
@@ -1557,10 +1654,10 @@ class AnsiTerminalBuffer(
                     bracketedPasteMode = false
                     scrollTop = 0
                     scrollBottom = rows - 1
-                    currentStyle = AnsiStyle()
+                    currentStyle = DefaultAnsiStyle
                     savedCursorRow = 0
                     savedCursorCol = 0
-                    savedStyle = AnsiStyle()
+                    savedStyle = DefaultAnsiStyle
                     savedOriginMode = false
                     savedAutoWrapMode = true
                     savedPendingWrap = false
@@ -1576,7 +1673,7 @@ class AnsiTerminalBuffer(
 
     private fun handleSgr(params: String) {
         if (params.isEmpty() || params == "0") {
-            currentStyle = AnsiStyle()
+            currentStyle = DefaultAnsiStyle
             return
         }
         val tokens = params.split(';')
@@ -1584,7 +1681,7 @@ class AnsiTerminalBuffer(
         while (i < tokens.size) {
             val token = tokens[i]
             if (token.isEmpty()) {
-                currentStyle = AnsiStyle()
+                currentStyle = DefaultAnsiStyle
                 i++
                 continue
             }
@@ -1644,7 +1741,7 @@ class AnsiTerminalBuffer(
                 continue
             }
             when (code) {
-                0 -> currentStyle = AnsiStyle()
+                0 -> currentStyle = DefaultAnsiStyle
                 1 -> currentStyle = currentStyle.copy(bold = true)
                 2 -> {
                     val newFg = if (currentStyle.color == DefaultTerminalFgColor) FaintTerminalFgColor else currentStyle.color
@@ -1782,9 +1879,9 @@ class AnsiTerminalBuffer(
             var currentSpanStyle: AnsiStyle? = null
 
             for (i in 0 until chars.length) {
-                val style = if (i < styles.size) styles[i] else AnsiStyle()
+                val style = if (i < styles.size) styles[i] else DefaultAnsiStyle
                 if (style != currentSpanStyle) {
-                    if (currentSpanStyle != null && currentSpanStyle != AnsiStyle()) {
+                    if (currentSpanStyle != null && currentSpanStyle != DefaultAnsiStyle) {
                         builder.addStyle(
                             toSpanStyle(currentSpanStyle),
                             spanStart,
@@ -1795,7 +1892,7 @@ class AnsiTerminalBuffer(
                     currentSpanStyle = style
                 }
             }
-            if (currentSpanStyle != null && currentSpanStyle != AnsiStyle()) {
+            if (currentSpanStyle != null && currentSpanStyle != DefaultAnsiStyle) {
                 builder.addStyle(
                     toSpanStyle(currentSpanStyle),
                     spanStart,
@@ -1870,15 +1967,21 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
     private var streamCollectJob: Job? = null
     private var disconnectCollectJob: Job? = null
     private var syncFlushJob: Job? = null
+    private var frameFlushJob: Job? = null
+    private var connectJob: Job? = null
+    private var hostKeyDecision: CompletableDeferred<Boolean>? = null
+    private val snapshotPublishLock = Any()
+    @Volatile
+    private var lastSnapshotPublishNs = 0L
 
     init {
-        val loadedProfiles = loadProfiles()
-        val lastSelectedId = prefs.getInt(KEY_SELECTED_PROFILE, 0)
-        val selectedIdx = loadedProfiles.indexOfFirst { it.id == lastSelectedId }.let { if (it >= 0) it else 0 }
+        val savedFontSize = prefs.getFloat(KEY_FONT_SIZE_SP, 12f)
+            .coerceIn(MIN_FONT_SIZE_SP, MAX_FONT_SIZE_SP)
+        val savedKeepScreenOn = prefs.getBoolean(KEY_KEEP_SCREEN_ON, false)
 
         val dm = application.resources.displayMetrics
         val density = dm.density.coerceAtLeast(1f)
-        val fontPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 12f, dm).coerceAtLeast(10f)
+        val fontPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, savedFontSize, dm).coerceAtLeast(10f)
         val approxCharWidthPx = (fontPx * 0.6f).coerceAtLeast(6f)
         val approxCharHeightPx = (fontPx * 1.28f).coerceAtLeast(12f)
         val availWidthPx = (dm.widthPixels - (12f * density).toInt()).coerceAtLeast(200)
@@ -1889,26 +1992,44 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
 
         _uiState.update {
             it.copy(
-                profiles = loadedProfiles,
-                selectedProfileIndex = selectedIdx,
+                isLoadingProfiles = true,
+                fontSizeSp = savedFontSize,
+                keepScreenOn = savedKeepScreenOn,
                 ptyCols = estCols,
                 ptyRows = estRows,
                 ptyWidthPx = availWidthPx,
                 ptyHeightPx = availHeightPx
             )
         }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val loadedProfiles = loadProfiles()
+            val lastSelectedId = prefs.getInt(KEY_SELECTED_PROFILE, 0)
+            val selectedIdx = loadedProfiles.indexOfFirst { it.id == lastSelectedId }.let { if (it >= 0) it else 0 }
+            _uiState.update { state ->
+                state.copy(
+                    profiles = if (state.profiles.isEmpty()) loadedProfiles else state.profiles,
+                    selectedProfileIndex = if (state.profiles.isEmpty()) selectedIdx else state.selectedProfileIndex,
+                    isLoadingProfiles = false
+                )
+            }
+        }
     }
 
-    private fun publishTerminalSnapshot(snap: TerminalSnapshot = terminalBuffer.captureSnapshot()) {
-        _uiState.update {
-            it.copy(
-                terminalLines = snap.lines,
-                cursorRow = snap.cursorRow,
-                cursorCol = snap.cursorCol,
-                cursorVisible = snap.cursorVisible,
-                viewportTop = snap.viewportTop,
-                isInAltScreen = snap.isInAltScreen
-            )
+    private fun publishTerminalSnapshot() {
+        synchronized(snapshotPublishLock) {
+            val snap = terminalBuffer.captureSnapshot()
+            lastSnapshotPublishNs = System.nanoTime()
+            _uiState.update {
+                it.copy(
+                    terminalLines = snap.lines,
+                    cursorRow = snap.cursorRow,
+                    cursorCol = snap.cursorCol,
+                    cursorVisible = snap.cursorVisible,
+                    viewportTop = snap.viewportTop,
+                    isInAltScreen = snap.isInAltScreen
+                )
+            }
         }
     }
 
@@ -1931,7 +2052,17 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                     }
                 } else {
                     syncFlushJob?.cancel()
-                    publishTerminalSnapshot()
+                    val elapsedNs = System.nanoTime() - lastSnapshotPublishNs
+                    if (elapsedNs >= FRAME_INTERVAL_NS) {
+                        frameFlushJob?.cancel()
+                        publishTerminalSnapshot()
+                    } else if (frameFlushJob?.isActive != true) {
+                        val remainingMs = ((FRAME_INTERVAL_NS - elapsedNs) / 1_000_000L).coerceIn(1L, 16L)
+                        frameFlushJob = viewModelScope.launch(Dispatchers.Default) {
+                            delay(remainingMs)
+                            publishTerminalSnapshot()
+                        }
+                    }
                 }
             }
         }
@@ -1948,6 +2079,8 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
             _uiState.update {
                 it.copy(
                     connectionStatus = ConnectionStatus.CONNECTED,
+                    isTerminalOpen = true,
+                    disconnectBannerMessage = null,
                     terminalLines = snap.lines,
                     cursorRow = snap.cursorRow,
                     cursorCol = snap.cursorCol,
@@ -2148,13 +2281,56 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(saveSuccessMessage = null) }
     }
 
-    fun connect() {
+    fun setErrorMessage(message: String?) {
+        _uiState.update { it.copy(errorMessage = message) }
+    }
+
+    fun respondToHostKeyPrompt(accept: Boolean) {
+        hostKeyDecision?.complete(accept)
+        _uiState.update { it.copy(pendingHostKeyPrompt = null) }
+    }
+
+    fun cancelConnect() {
+        hostKeyDecision?.complete(false)
+        hostKeyDecision = null
+        connectJob?.cancel()
+        connectJob = null
+        boundService?.sshClient?.cancelPendingConnect()
+        _uiState.update { state ->
+            state.copy(
+                connectionStatus = ConnectionStatus.DISCONNECTED,
+                connectingProfileId = null,
+                pendingHostKeyPrompt = null,
+                statusMessage = null,
+                disconnectBannerMessage = if (state.isTerminalOpen) "Reconnect cancelled" else null
+            )
+        }
+    }
+
+    fun reconnect() {
+        connect(isReconnect = true)
+    }
+
+    fun closeTerminal() {
+        cancelConnect()
+        _uiState.update {
+            it.copy(
+                isTerminalOpen = false,
+                disconnectBannerMessage = null,
+                errorMessage = null,
+                statusMessage = null
+            )
+        }
+    }
+
+    fun connect(isReconnect: Boolean = false) {
         val service = boundService
         if (service == null) {
             _uiState.update {
                 it.copy(
                     connectingProfileId = null,
-                    errorMessage = "SSH background service is still initializing. Try again."
+                    errorMessage = "SSH background service is still initializing. Try again.",
+                    disconnectBannerMessage = if (it.isTerminalOpen) "SSH background service is still initializing." else null
                 )
             }
             return
@@ -2212,7 +2388,16 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
         }
 
         // Persist profile on connect
-        saveProfileToPrefs(profile)
+        val saveResult = runCatching { saveProfileToPrefs(profile) }
+        if (saveResult.isFailure) {
+            _uiState.update {
+                it.copy(
+                    connectingProfileId = null,
+                    errorMessage = "Failed to encrypt credentials: ${saveResult.exceptionOrNull()?.message}"
+                )
+            }
+            return
+        }
         val updatedProfiles = state.profiles.toMutableList()
         val existingIndex = updatedProfiles.indexOfFirst { it.id == profile.id }
         if (existingIndex >= 0) {
@@ -2221,26 +2406,54 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
             updatedProfiles.add(profile)
         }
 
+        hostKeyDecision?.complete(false)
+        hostKeyDecision = null
+        connectJob?.cancel()
+        service.sshClient.cancelPendingConnect()
         syncFlushJob?.cancel()
-        _uiState.update {
-            it.copy(
-                profiles = updatedProfiles,
-                isEditorOpen = false,
-                isCreatingNewProfile = false,
-                editingProfile = null,
-                connectingProfileId = profile.id,
-                connectionStatus = ConnectionStatus.CONNECTING,
-                errorMessage = null,
-                statusMessage = "Connecting to ${profile.username}@${profile.host}:${profile.port}...",
-                terminalLines = terminalBuffer.clear(),
-                cursorRow = terminalBuffer.currentCursorRow,
-                cursorCol = terminalBuffer.currentCursorCol,
-                cursorVisible = terminalBuffer.isCursorVisible,
-                viewportTop = terminalBuffer.currentViewportTop,
-                isInAltScreen = terminalBuffer.isInAltScreen
-            )
+        frameFlushJob?.cancel()
+
+        if (isReconnect) {
+            terminalBuffer.processText("\r\n--- Reconnecting to ${profile.host}... ---\r\n")
+            val snap = terminalBuffer.captureSnapshot()
+            _uiState.update {
+                it.copy(
+                    profiles = updatedProfiles,
+                    connectingProfileId = profile.id,
+                    connectionStatus = ConnectionStatus.CONNECTING,
+                    isTerminalOpen = true,
+                    disconnectBannerMessage = null,
+                    errorMessage = null,
+                    statusMessage = "Reconnecting to ${profile.username}@${profile.host}:${profile.port}...",
+                    terminalLines = snap.lines,
+                    cursorRow = snap.cursorRow,
+                    cursorCol = snap.cursorCol,
+                    cursorVisible = snap.cursorVisible,
+                    viewportTop = snap.viewportTop,
+                    isInAltScreen = snap.isInAltScreen
+                )
+            }
+        } else {
+            _uiState.update {
+                it.copy(
+                    profiles = updatedProfiles,
+                    connectingProfileId = profile.id,
+                    connectionStatus = ConnectionStatus.CONNECTING,
+                    disconnectBannerMessage = null,
+                    errorMessage = null,
+                    statusMessage = "Connecting to ${profile.username}@${profile.host}:${profile.port}...",
+                    terminalLines = terminalBuffer.clear(),
+                    cursorRow = terminalBuffer.currentCursorRow,
+                    cursorCol = terminalBuffer.currentCursorCol,
+                    cursorVisible = terminalBuffer.isCursorVisible,
+                    viewportTop = terminalBuffer.currentViewportTop,
+                    isInAltScreen = terminalBuffer.isInAltScreen
+                )
+            }
         }
 
+        val appContext = getApplication<Application>()
+        val knownHostsFile = File(appContext.filesDir, "known_hosts")
         val config = SshConnectionConfig(
             host = profile.host,
             port = profile.port,
@@ -2249,54 +2462,92 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
             initialCols = state.ptyCols,
             initialRows = state.ptyRows,
             initialWidthPx = state.ptyWidthPx,
-            initialHeightPx = state.ptyHeightPx
+            initialHeightPx = state.ptyHeightPx,
+            ptyType = profile.terminalType,
+            knownHostsFile = knownHostsFile,
+            hostKeyVerifier = { prompt ->
+                val deferred = CompletableDeferred<Boolean>()
+                hostKeyDecision = deferred
+                _uiState.update { it.copy(pendingHostKeyPrompt = prompt) }
+                try {
+                    runBlocking { deferred.await() }
+                } catch (_: CancellationException) {
+                    false
+                } finally {
+                    if (hostKeyDecision === deferred) {
+                        hostKeyDecision = null
+                    }
+                    _uiState.update { it.copy(pendingHostKeyPrompt = null) }
+                }
+            }
         )
 
-        viewModelScope.launch {
-            val result = service.sshClient.connect(config)
-            result.onSuccess {
-                val appContext = getApplication<Application>()
-                val startIntent = Intent(appContext, SshForegroundService::class.java).apply {
-                    action = SshForegroundService.ACTION_START_SESSION
-                    putExtra(SshForegroundService.EXTRA_HOSTNAME, "${profile.label} (${profile.host})")
+        connectJob = viewModelScope.launch {
+            try {
+                val result = service.sshClient.connect(config)
+                result.onSuccess {
+                    val startIntent = Intent(appContext, SshForegroundService::class.java).apply {
+                        action = SshForegroundService.ACTION_START_SESSION
+                        putExtra(SshForegroundService.EXTRA_HOSTNAME, "${profile.label} (${profile.host})")
+                    }
+                    ContextCompat.startForegroundService(appContext, startIntent)
+                    _uiState.update {
+                        it.copy(
+                            connectionStatus = ConnectionStatus.CONNECTED,
+                            isTerminalOpen = true,
+                            isEditorOpen = false,
+                            isCreatingNewProfile = false,
+                            editingProfile = null,
+                            connectingProfileId = null,
+                            disconnectBannerMessage = null,
+                            statusMessage = null,
+                            errorMessage = null,
+                            pendingHostKeyPrompt = null
+                        )
+                    }
+                }.onFailure { err ->
+                    val message = err.localizedMessage ?: err.javaClass.simpleName
+                    _uiState.update { current ->
+                        val inTerminal = isReconnect || current.isTerminalOpen
+                        current.copy(
+                            connectionStatus = ConnectionStatus.DISCONNECTED,
+                            connectingProfileId = null,
+                            statusMessage = null,
+                            pendingHostKeyPrompt = null,
+                            disconnectBannerMessage = if (inTerminal) "Reconnect failed: $message" else null,
+                            errorMessage = if (inTerminal) null else "Connection failed: $message"
+                        )
+                    }
                 }
-                ContextCompat.startForegroundService(appContext, startIntent)
-                _uiState.update {
-                    it.copy(
-                        connectionStatus = ConnectionStatus.CONNECTED,
-                        connectingProfileId = null,
-                        statusMessage = null,
-                        errorMessage = null
-                    )
-                }
-            }.onFailure { err ->
-                _uiState.update {
-                    it.copy(
-                        connectionStatus = ConnectionStatus.DISCONNECTED,
-                        connectingProfileId = null,
-                        statusMessage = null,
-                        errorMessage = "Connection failed: ${err.localizedMessage ?: err.javaClass.simpleName}"
-                    )
-                }
+            } catch (_: CancellationException) {
+                // Handled by cancelConnect()
             }
         }
     }
 
     fun disconnect() {
+        connectJob?.cancel()
+        connectJob = null
         boundService?.sshClient?.disconnect()
         boundService?.stopSessionForeground()
-        onDisconnected(null)
+        onDisconnected(reason = null, closeTerminalView = true)
     }
 
-    private fun onDisconnected(reason: String?) {
+    private fun onDisconnected(reason: String?, closeTerminalView: Boolean = false) {
         syncFlushJob?.cancel()
-        _uiState.update {
-            it.copy(
+        frameFlushJob?.cancel()
+        _uiState.update { state ->
+            val keepTerminalVisible = !closeTerminalView && state.isTerminalOpen
+            state.copy(
                 connectionStatus = ConnectionStatus.DISCONNECTED,
+                isTerminalOpen = keepTerminalVisible,
                 connectingProfileId = null,
                 ctrlLatched = false,
+                altLatched = false,
                 statusMessage = null,
-                errorMessage = reason
+                pendingHostKeyPrompt = null,
+                disconnectBannerMessage = if (keepTerminalVisible) (reason ?: "Remote host closed the connection") else null,
+                errorMessage = if (keepTerminalVisible) null else reason
             )
         }
     }
@@ -2340,41 +2591,62 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
 
     fun updateFontSize(newSizeSp: Float) {
         val clamped = newSizeSp.coerceIn(MIN_FONT_SIZE_SP, MAX_FONT_SIZE_SP)
+        prefs.edit().putFloat(KEY_FONT_SIZE_SP, clamped).apply()
         _uiState.update { it.copy(fontSizeSp = clamped) }
     }
 
     fun toggleKeepScreenOn() {
-        _uiState.update { it.copy(keepScreenOn = !it.keepScreenOn) }
+        val next = !_uiState.value.keepScreenOn
+        prefs.edit().putBoolean(KEY_KEEP_SCREEN_ON, next).apply()
+        _uiState.update { it.copy(keepScreenOn = next) }
     }
 
     fun toggleCtrlLatch() {
         _uiState.update { it.copy(ctrlLatched = !it.ctrlLatched) }
     }
 
+    fun toggleAltLatch() {
+        _uiState.update { it.copy(altLatched = !it.altLatched) }
+    }
+
     /**
      * Handles single character input from soft or hardware keyboard.
-     * If CTRL is latched, sends (char.code - 64) and automatically unlatches CTRL.
+     * Applies latched CTRL and/or ALT modifiers and automatically unlatches them.
      */
     fun onCharacterTyped(char: Char) {
-        val wasCtrlLatched = _uiState.value.ctrlLatched
-        if (wasCtrlLatched) {
-            _uiState.update { it.copy(ctrlLatched = false) }
-            val ctrlByte = AnsiTerminalBuffer.computeCtrlByte(char)
-            sendRawBytes(byteArrayOf(ctrlByte))
-        } else {
-            sendRawBytes(char.toString().toByteArray(Charsets.UTF_8))
+        val state = _uiState.value
+        val wasCtrl = state.ctrlLatched
+        val wasAlt = state.altLatched
+        if (wasCtrl || wasAlt) {
+            _uiState.update { it.copy(ctrlLatched = false, altLatched = false) }
         }
+        val bytes = when {
+            wasCtrl && wasAlt -> byteArrayOf(0x1B, AnsiTerminalBuffer.computeCtrlByte(char))
+            wasCtrl -> byteArrayOf(AnsiTerminalBuffer.computeCtrlByte(char))
+            wasAlt -> byteArrayOf(0x1B) + char.toString().toByteArray(Charsets.UTF_8)
+            else -> char.toString().toByteArray(Charsets.UTF_8)
+        }
+        sendRawBytes(bytes)
     }
 
     fun sendCtrlSignal(letter: Char) {
-        _uiState.update { it.copy(ctrlLatched = false) }
+        _uiState.update { it.copy(ctrlLatched = false, altLatched = false) }
         val ctrlByte = AnsiTerminalBuffer.computeCtrlByte(letter)
         sendRawBytes(byteArrayOf(ctrlByte))
     }
 
     fun sendVt100Sequence(sequence: String) {
-        _uiState.update { it.copy(ctrlLatched = false) }
-        val effectiveSeq = if (terminalBuffer.isApplicationCursorKeys) {
+        val wasAlt = _uiState.value.altLatched
+        _uiState.update { it.copy(ctrlLatched = false, altLatched = false) }
+        val effectiveSeq = if (wasAlt) {
+            when (sequence) {
+                "\u001B[A" -> "\u001B[1;3A"
+                "\u001B[B" -> "\u001B[1;3B"
+                "\u001B[C" -> "\u001B[1;3C"
+                "\u001B[D" -> "\u001B[1;3D"
+                else -> "\u001B$sequence"
+            }
+        } else if (terminalBuffer.isApplicationCursorKeys) {
             when (sequence) {
                 "\u001B[A" -> "\u001BOA"
                 "\u001B[B" -> "\u001BOB"
@@ -2465,7 +2737,8 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                     authType = authType,
                     password = KeyStoreCrypto.decrypt(prefs.getString("${prefix}password", "") ?: ""),
                     privateKey = KeyStoreCrypto.decrypt(prefs.getString("${prefix}privateKey", "") ?: ""),
-                    passphrase = KeyStoreCrypto.decrypt(prefs.getString("${prefix}passphrase", "") ?: "")
+                    passphrase = KeyStoreCrypto.decrypt(prefs.getString("${prefix}passphrase", "") ?: ""),
+                    terminalType = prefs.getString("${prefix}terminalType", def.terminalType) ?: def.terminalType
                 )
             }
         }
@@ -2504,7 +2777,8 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
             authType = authType,
             password = KeyStoreCrypto.decrypt(prefs.getString("${prefix}password", "") ?: ""),
             privateKey = KeyStoreCrypto.decrypt(prefs.getString("${prefix}privateKey", "") ?: ""),
-            passphrase = KeyStoreCrypto.decrypt(prefs.getString("${prefix}passphrase", "") ?: "")
+            passphrase = KeyStoreCrypto.decrypt(prefs.getString("${prefix}passphrase", "") ?: ""),
+            terminalType = prefs.getString("${prefix}terminalType", defaultDef.terminalType) ?: defaultDef.terminalType
         )
     }
 
@@ -2519,6 +2793,7 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
             .putString("${prefix}password", KeyStoreCrypto.encrypt(profile.password))
             .putString("${prefix}privateKey", KeyStoreCrypto.encrypt(profile.privateKey))
             .putString("${prefix}passphrase", KeyStoreCrypto.encrypt(profile.passphrase))
+            .putString("${prefix}terminalType", profile.terminalType.ifBlank { "xterm-256color" })
             .putInt(KEY_SELECTED_PROFILE, profile.id)
 
         val currentIds = getStoredProfileIds().toMutableList()
@@ -2540,10 +2815,23 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
         editor.remove("${prefix}password")
         editor.remove("${prefix}privateKey")
         editor.remove("${prefix}passphrase")
+        editor.remove("${prefix}terminalType")
 
         val currentIds = getStoredProfileIds().filter { it != profileId }
         editor.putString(KEY_PROFILE_IDS, currentIds.joinToString(","))
         editor.apply()
+    }
+
+    override fun onCleared() {
+        hostKeyDecision?.complete(false)
+        hostKeyDecision = null
+        connectJob?.cancel()
+        streamCollectJob?.cancel()
+        disconnectCollectJob?.cancel()
+        syncFlushJob?.cancel()
+        frameFlushJob?.cancel()
+        saveSuccessJob?.cancel()
+        super.onCleared()
     }
 
     companion object {
@@ -2551,7 +2839,10 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
         private const val KEY_SELECTED_PROFILE = "selected_profile_index"
         private const val KEY_PROFILE_IDS = "profile_ids"
         private const val KEY_NEXT_PROFILE_ID = "next_profile_id"
-        const val MIN_FONT_SIZE_SP = 9f
-        const val MAX_FONT_SIZE_SP = 15f
+        private const val KEY_FONT_SIZE_SP = "terminal_font_size_sp"
+        private const val KEY_KEEP_SCREEN_ON = "terminal_keep_screen_on"
+        private const val FRAME_INTERVAL_NS = 16_000_000L
+        const val MIN_FONT_SIZE_SP = 8f
+        const val MAX_FONT_SIZE_SP = 22f
     }
 }

@@ -86,5 +86,18 @@ class TerminalUiStateTest {
         assertEquals(1, updatedState.profiles.size)
         assertEquals(2, updatedState.profiles.first().id)
     }
+
+    @Test
+    fun `new state and profile defaults match expected terminal and connection fields`() {
+        val profile = HostProfile(id = 0, label = "Pi", host = "192.168.1.50")
+        assertEquals("xterm-256color", profile.terminalType)
+
+        val state = TerminalUiState()
+        assertFalse(state.isLoadingProfiles)
+        assertFalse(state.isTerminalOpen)
+        assertFalse(state.altLatched)
+        assertNull(state.disconnectBannerMessage)
+        assertNull(state.pendingHostKeyPrompt)
+    }
 }
 
