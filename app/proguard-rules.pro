@@ -7,6 +7,11 @@
     <init>(...);
 }
 
+# Fix for androidx.lifecycle:lifecycle-runtime-compose:2.8.2 consumer ProGuard typo (b/349889660)
+-keep public class androidx.compose.ui.platform.AndroidCompositionLocals_androidKt {
+    public static androidx.compose.runtime.ProvidableCompositionLocal getLocalLifecycleOwner();
+}
+
 # Preserve JSch crypto algorithms, key exchange, and reflection classes
 -keep class com.jcraft.jsch.** { *; }
 -dontwarn com.jcraft.jsch.**
