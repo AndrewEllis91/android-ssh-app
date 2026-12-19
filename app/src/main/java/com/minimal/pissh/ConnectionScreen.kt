@@ -144,8 +144,19 @@ fun ConnectionScreen(
     onCheckForUpdate: () -> Unit = {},
     onDownloadUpdate: () -> Unit = {},
     onCancelUpdateDownload: () -> Unit = {},
-    onSetUpdateError: (String) -> Unit = {}
+    onSetUpdateError: (String) -> Unit = {},
+    onSetOsc52ClipboardEnabled: (Boolean) -> Unit = {},
+    onGenerateEd25519Key: (String, String, String, (Result<StoredSshKey>) -> Unit) -> Unit = { _, _, _, _ -> },
+    onImportKey: (String, String, String, (Result<StoredSshKey>) -> Unit) -> Unit = { _, _, _, _ -> },
+    onSaveInlineKeyToVault: (String, String, String) -> Unit = { _, _, _ -> },
+    onDeleteStoredKey: (String) -> Unit = {},
+    onRefreshKnownHosts: () -> Unit = {},
+    onRemoveKnownHost: (KnownHostEntry) -> Unit = {},
+    onClearAllKnownHosts: () -> Unit = {}
 ) {
+    var showKeyVaultDialog by remember { mutableStateOf(false) }
+    var showKnownHostsDialog by remember { mutableStateOf(false) }
+
     Box(modifier = Modifier.fillMaxSize()) {
         if (uiState.isEditorOpen) {
             ConnectionEditorScreen(
@@ -158,7 +169,9 @@ fun ConnectionScreen(
                 onCancelConnect = onCancelConnect,
                 onShowError = onShowError,
                 onToggleKeepScreenOn = onToggleKeepScreenOn,
-                onSetSkipDisconnectConfirm = onSetSkipDisconnectConfirm
+                onSetSkipDisconnectConfirm = onSetSkipDisconnectConfirm,
+                onOpenKeyVault = { showKeyVaultDialog = true },
+                onSaveInlineKeyToVault = onSaveInlineKeyToVault
             )
         } else {
             ConnectionListScreen(
@@ -172,7 +185,32 @@ fun ConnectionScreen(
                 onMoveProfileDown = onMoveProfileDown,
                 onReturnToTerminal = onReturnToTerminal,
                 onSetSkipDisconnectConfirm = onSetSkipDisconnectConfirm,
-                onOpenUpdateDialog = onOpenUpdateDialog
+                onOpenUpdateDialog = onOpenUpdateDialog,
+                onOpenKeyVault = { showKeyVaultDialog = true },
+                onOpenKnownHosts = {
+                    onRefreshKnownHosts()
+                    showKnownHostsDialog = true
+                },
+                onSetOsc52ClipboardEnabled = onSetOsc52ClipboardEnabled
+            )
+        }
+
+        if (showKeyVaultDialog) {
+            KeyVaultDialog(
+                storedKeys = uiState.storedKeys,
+                onDismiss = { showKeyVaultDialog = false },
+                onGenerateEd25519Key = onGenerateEd25519Key,
+                onImportKey = onImportKey,
+                onDeleteKey = onDeleteStoredKey
+            )
+        }
+
+        if (showKnownHostsDialog) {
+            KnownHostsDialog(
+                entries = uiState.knownHosts,
+                onDismiss = { showKnownHostsDialog = false },
+                onRemoveEntry = onRemoveKnownHost,
+                onClearAll = onClearAllKnownHosts
             )
         }
 
@@ -233,7 +271,10 @@ private fun ConnectionListScreen(
     onMoveProfileDown: (Int) -> Unit,
     onReturnToTerminal: (Int?) -> Unit,
     onSetSkipDisconnectConfirm: (Boolean) -> Unit,
-    onOpenUpdateDialog: () -> Unit = {}
+    onOpenUpdateDialog: () -> Unit = {},
+    onOpenKeyVault: () -> Unit = {},
+    onOpenKnownHosts: () -> Unit = {},
+    onSetOsc52ClipboardEnabled: (Boolean) -> Unit = {}
 ) {
     val haptics = LocalHapticFeedback.current
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
@@ -317,6 +358,68 @@ private fun ConnectionListScreen(
                                 onClick = {
                                     onSetSkipDisconnectConfirm(!uiState.skipDisconnectConfirm)
                                     showOverflowMenu = false
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("OSC 52 clipboard sync") },
+                                trailingIcon = {
+                                    Checkbox(
+                                        checked = uiState.osc52ClipboardEnabled,
+                                        onCheckedChange = null
+                                    )
+                                },
+                                onClick = {
+                                    onSetOsc52ClipboardEnabled(!uiState.osc52ClipboardEnabled)
+                                    showOverflowMenu = false
+                                }
+                            )
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = { Text("SSH Key Vault") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = AppIcons.Key,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                },
+                                trailingIcon = {
+                                    if (uiState.storedKeys.isNotEmpty()) {
+                                        Text(
+                                            text = "${uiState.storedKeys.size}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onOpenKeyVault()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Known Hosts") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = AppIcons.Shield,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                },
+                                trailingIcon = {
+                                    if (uiState.knownHosts.isNotEmpty()) {
+                                        Text(
+                                            text = "${uiState.knownHosts.size}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onOpenKnownHosts()
                                 }
                             )
                             HorizontalDivider()
@@ -1127,7 +1230,9 @@ private fun ConnectionEditorScreen(
     onCancelConnect: () -> Unit,
     onShowError: (String) -> Unit,
     onToggleKeepScreenOn: () -> Unit,
-    onSetSkipDisconnectConfirm: (Boolean) -> Unit
+    onSetSkipDisconnectConfirm: (Boolean) -> Unit,
+    onOpenKeyVault: () -> Unit = {},
+    onSaveInlineKeyToVault: (String, String, String) -> Unit = { _, _, _ -> }
 ) {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
@@ -1152,6 +1257,9 @@ private fun ConnectionEditorScreen(
     var portText by remember(profile.id) { mutableStateOf(profile.port.toString()) }
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showEmulationMenu by remember { mutableStateOf(false) }
+    var showVaultPickerMenu by remember { mutableStateOf(false) }
+    var showAddTunnelDialog by remember { mutableStateOf(false) }
+    var showSaveKeyToVaultDialog by remember { mutableStateOf(false) }
     var showDeleteConfirmDialog by remember { mutableStateOf(false) }
     val portError = portText.isNotEmpty() && (portText.toIntOrNull() !in 1..65535)
 
@@ -1606,79 +1714,221 @@ private fun ConnectionEditorScreen(
                             modifier = Modifier.fillMaxWidth()
                         )
                     } else {
-                        FilledTonalButton(
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                keyFilePicker.launch(arrayOf("*/*"))
-                            },
-                            enabled = !isConnecting,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(50.dp),
-                            shape = RoundedCornerShape(20.dp)
-                        ) {
-                            Icon(AppIcons.Key, contentDescription = null, Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = if (profile.privateKey.isNotBlank()) {
-                                    "Change OpenSSH Key (${profile.privateKey.trim().lines().size} lines)"
-                                } else {
-                                    "Import OpenSSH Key (.pem / .id_rsa)"
-                                },
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.SemiBold
-                            )
+                        val selectedVaultKey = profile.keyId?.let { id ->
+                            uiState.storedKeys.firstOrNull { it.id == id }
                         }
 
-                        if (profile.privateKey.isNotBlank()) {
-                            TextField(
-                                value = profile.privateKey,
-                                onValueChange = { value -> onUpdateProfile { it.copy(privateKey = value) } },
-                                label = { Text("OpenSSH Private Key") },
-                                enabled = !isConnecting,
-                                minLines = 3,
-                                maxLines = 5,
-                                shape = RoundedCornerShape(20.dp),
-                                textStyle = LocalTextStyle.current.copy(
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 11.sp
-                                ),
-                                colors = TextFieldDefaults.colors(
-                                    focusedIndicatorColor = Color.Transparent,
-                                    unfocusedIndicatorColor = Color.Transparent,
-                                    disabledIndicatorColor = Color.Transparent,
-                                    focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest
-                                ),
-                                trailingIcon = {
-                                    IconButton(onClick = { onUpdateProfile { it.copy(privateKey = "") } }) {
-                                        Icon(Icons.Outlined.Clear, contentDescription = "Clear Key")
+                        // Vault Key Picker + Manage Vault button
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(modifier = Modifier.weight(1f)) {
+                                Surface(
+                                    shape = RoundedCornerShape(20.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable(enabled = !isConnecting) { showVaultPickerMenu = true }
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Icon(
+                                                imageVector = AppIcons.Key,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Text(
+                                                text = selectedVaultKey?.name ?: "Custom Inline Key",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Icon(
+                                            imageVector = Icons.Default.ArrowDropDown,
+                                            contentDescription = "Choose SSH key"
+                                        )
                                     }
+                                }
+                                DropdownMenu(
+                                    expanded = showVaultPickerMenu,
+                                    onDismissRequest = { showVaultPickerMenu = false }
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("Custom Inline Key") },
+                                        onClick = {
+                                            showVaultPickerMenu = false
+                                            onUpdateProfile { it.copy(keyId = null) }
+                                        }
+                                    )
+                                    if (uiState.storedKeys.isNotEmpty()) {
+                                        HorizontalDivider()
+                                        uiState.storedKeys.forEach { vaultKey ->
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Column {
+                                                        Text(vaultKey.name)
+                                                        if (vaultKey.keyType.isNotBlank()) {
+                                                            Text(
+                                                                text = vaultKey.keyType,
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                            )
+                                                        }
+                                                    }
+                                                },
+                                                onClick = {
+                                                    showVaultPickerMenu = false
+                                                    onUpdateProfile { it.copy(keyId = vaultKey.id) }
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = onOpenKeyVault,
+                                enabled = !isConnecting,
+                                shape = RoundedCornerShape(20.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                modifier = Modifier.height(46.dp)
+                            ) {
+                                Text("Vault", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+
+                        if (selectedVaultKey != null) {
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(
+                                        text = "Using vault key: ${selectedVaultKey.name}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    if (selectedVaultKey.fingerprintSha256.isNotBlank()) {
+                                        Text(
+                                            text = selectedVaultKey.fingerprintSha256,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = { onUpdateProfile { it.copy(keyId = null) } },
+                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                                        modifier = Modifier.height(28.dp)
+                                    ) {
+                                        Text("Switch to inline key", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            }
+                        } else {
+                            FilledTonalButton(
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    keyFilePicker.launch(arrayOf("*/*"))
                                 },
+                                enabled = !isConnecting,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(50.dp),
+                                shape = RoundedCornerShape(20.dp)
+                            ) {
+                                Icon(AppIcons.Key, contentDescription = null, Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = if (profile.privateKey.isNotBlank()) {
+                                        "Change OpenSSH Key (${profile.privateKey.trim().lines().size} lines)"
+                                    } else {
+                                        "Import OpenSSH Key (.pem / .id_rsa)"
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+
+                            if (profile.privateKey.isNotBlank()) {
+                                TextField(
+                                    value = profile.privateKey,
+                                    onValueChange = { value -> onUpdateProfile { it.copy(privateKey = value) } },
+                                    label = { Text("OpenSSH Private Key") },
+                                    enabled = !isConnecting,
+                                    minLines = 3,
+                                    maxLines = 5,
+                                    shape = RoundedCornerShape(20.dp),
+                                    textStyle = LocalTextStyle.current.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp
+                                    ),
+                                    colors = TextFieldDefaults.colors(
+                                        focusedIndicatorColor = Color.Transparent,
+                                        unfocusedIndicatorColor = Color.Transparent,
+                                        disabledIndicatorColor = Color.Transparent,
+                                        focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest
+                                    ),
+                                    trailingIcon = {
+                                        IconButton(onClick = { onUpdateProfile { it.copy(privateKey = "") } }) {
+                                            Icon(Icons.Outlined.Clear, contentDescription = "Clear Key")
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+
+                                OutlinedButton(
+                                    onClick = { showSaveKeyToVaultDialog = true },
+                                    enabled = !isConnecting,
+                                    shape = RoundedCornerShape(20.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(AppIcons.Key, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Save Key to Vault")
+                                }
+                            }
+
+                            MaterialYouPillTextField(
+                                value = profile.passphrase,
+                                onValueChange = { value -> onUpdateProfile { it.copy(passphrase = value) } },
+                                label = "Key Passphrase (Optional)",
+                                placeholder = "••••••••",
+                                isPassword = true,
+                                passwordVisible = showPassphrase,
+                                onTogglePasswordVisibility = { showPassphrase = !showPassphrase },
+                                enabled = !isConnecting,
+                                keyboardOptions = KeyboardOptions(
+                                    capitalization = KeyboardCapitalization.None,
+                                    autoCorrect = false,
+                                    keyboardType = KeyboardType.Password,
+                                    imeAction = ImeAction.Done
+                                ),
+                                keyboardActions = KeyboardActions(
+                                    onDone = { keyboardController?.hide() }
+                                ),
                                 modifier = Modifier.fillMaxWidth()
                             )
                         }
-
-                        MaterialYouPillTextField(
-                            value = profile.passphrase,
-                            onValueChange = { value -> onUpdateProfile { it.copy(passphrase = value) } },
-                            label = "Key Passphrase (Optional)",
-                            placeholder = "••••••••",
-                            isPassword = true,
-                            passwordVisible = showPassphrase,
-                            onTogglePasswordVisibility = { showPassphrase = !showPassphrase },
-                            enabled = !isConnecting,
-                            keyboardOptions = KeyboardOptions(
-                                capitalization = KeyboardCapitalization.None,
-                                autoCorrect = false,
-                                keyboardType = KeyboardType.Password,
-                                imeAction = ImeAction.Done
-                            ),
-                            keyboardActions = KeyboardActions(
-                                onDone = { keyboardController?.hide() }
-                            ),
-                            modifier = Modifier.fillMaxWidth()
-                        )
                     }
                 }
             }
@@ -1816,6 +2066,115 @@ private fun ConnectionEditorScreen(
                             }
                         }
                     }
+
+                    // Startup Command (Optional)
+                    MaterialYouPillTextField(
+                        value = profile.startupCommand,
+                        onValueChange = { value -> onUpdateProfile { it.copy(startupCommand = value) } },
+                        label = "Startup Command (Optional)",
+                        placeholder = "e.g. tmux new -A -s main",
+                        isMonospace = true,
+                        enabled = !isConnecting,
+                        keyboardOptions = KeyboardOptions(
+                            capitalization = KeyboardCapitalization.None,
+                            autoCorrect = false,
+                            imeAction = ImeAction.Done
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onDone = { keyboardController?.hide() }
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    // Local Port Forwarding (-L) rules
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = AppIcons.SwapHoriz,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Port Forwarding (-L)",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                        FilledTonalButton(
+                            onClick = { showAddTunnelDialog = true },
+                            enabled = !isConnecting,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.height(32.dp)
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Add", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+
+                    if (profile.portForwards.isEmpty()) {
+                        Text(
+                            text = "No saved local tunnels. Add one to reach remote web dashboards via 127.0.0.1.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        profile.portForwards.forEach { rule ->
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = rule.name,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "127.0.0.1:${rule.localPort} → ${rule.remoteHost}:${rule.remotePort}${if (rule.autoStart) " • auto" else ""}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            onUpdateProfile { p ->
+                                                p.copy(portForwards = p.portForwards.filter { it.id != rule.id })
+                                            }
+                                        },
+                                        enabled = !isConnecting,
+                                        modifier = Modifier.size(30.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Delete,
+                                            contentDescription = "Remove tunnel",
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1916,6 +2275,49 @@ private fun ConnectionEditorScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showDeleteConfirmDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showAddTunnelDialog) {
+        AddPortForwardDialog(
+            showSaveToProfileOption = false,
+            onDismiss = { showAddTunnelDialog = false },
+            onAdd = { rule, _ ->
+                showAddTunnelDialog = false
+                onUpdateProfile { it.copy(portForwards = it.portForwards + rule) }
+            }
+        )
+    }
+
+    if (showSaveKeyToVaultDialog) {
+        var keyName by remember { mutableStateOf(profile.label.ifBlank { "My SSH Key" }) }
+        AlertDialog(
+            onDismissRequest = { showSaveKeyToVaultDialog = false },
+            title = { Text("Save Key to Vault") },
+            text = {
+                MaterialYouPillTextField(
+                    value = keyName,
+                    onValueChange = { keyName = it },
+                    label = "Key Name",
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showSaveKeyToVaultDialog = false
+                        onSaveInlineKeyToVault(keyName, profile.privateKey, profile.passphrase)
+                    },
+                    enabled = keyName.trim().isNotEmpty()
+                ) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSaveKeyToVaultDialog = false }) {
                     Text("Cancel")
                 }
             }

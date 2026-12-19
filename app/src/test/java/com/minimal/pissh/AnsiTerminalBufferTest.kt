@@ -558,4 +558,67 @@ class AnsiTerminalBufferTest {
         assertTrue(prepared.textRuns[0].text.spanStyles.all { it.item.background == Color.Unspecified })
         assertEquals(Color(0xFF3FB950), prepared.textRuns[0].text.spanStyles.first().item.color)
     }
+
+    @Test
+    fun `tracks mouse tracking modes SGR alt scroll DECRQM and resets cleanly`() {
+        val responses = mutableListOf<String>()
+        val buffer = AnsiTerminalBuffer(initialCols = 80, initialRows = 24).apply {
+            onResponse = { bytes -> responses.add(String(bytes, Charsets.UTF_8)) }
+        }
+
+        assertEquals(MouseTrackingMode.NONE, buffer.currentMouseTrackingMode)
+        assertFalse(buffer.isSgrMouseMode)
+        assertFalse(buffer.isAltScrollMode)
+
+        buffer.processText("\u001B[?1000;1006;1007h")
+        assertEquals(MouseTrackingMode.X10_NORMAL, buffer.currentMouseTrackingMode)
+        assertTrue(buffer.isSgrMouseMode)
+        assertTrue(buffer.isAltScrollMode)
+
+        buffer.processText("\u001B[?1000\$p\u001B[?1006\$p")
+        assertTrue(responses.contains("\u001B[?1000;1\$y"))
+        assertTrue(responses.contains("\u001B[?1006;1\$y"))
+
+        buffer.processText("\u001B[?1002h")
+        assertEquals(MouseTrackingMode.BUTTON_EVENT, buffer.currentMouseTrackingMode)
+        buffer.processText("\u001B[?1003h")
+        assertEquals(MouseTrackingMode.ANY_EVENT, buffer.currentMouseTrackingMode)
+
+        // DECSTR soft reset clears mouse modes
+        buffer.processText("\u001B[!p")
+        assertEquals(MouseTrackingMode.NONE, buffer.currentMouseTrackingMode)
+        assertFalse(buffer.isSgrMouseMode)
+        assertFalse(buffer.isAltScrollMode)
+
+        // Re-enable then full clear()
+        buffer.processText("\u001B[?1000;1006h")
+        buffer.clear()
+        assertEquals(MouseTrackingMode.NONE, buffer.currentMouseTrackingMode)
+        assertFalse(buffer.isSgrMouseMode)
+    }
+
+    @Test
+    fun `handles OSC 52 clipboard writes with BEL ST large payloads and ignores reads and bad base64`() {
+        val writes = mutableListOf<String>()
+        val buffer = AnsiTerminalBuffer().apply {
+            onClipboardWrite = { writes.add(it) }
+        }
+
+        // BEL terminator
+        val helloB64 = java.util.Base64.getEncoder().encodeToString("hello world".toByteArray(Charsets.UTF_8))
+        buffer.processText("\u001B]52;c;$helloB64\u0007")
+        assertEquals(listOf("hello world"), writes)
+
+        // ST terminator + payload larger than 256 bytes
+        val longText = "PiSSH-OSC52-".repeat(40)
+        val longB64 = java.util.Base64.getEncoder().encodeToString(longText.toByteArray(Charsets.UTF_8))
+        buffer.processText("\u001B]52;c;$longB64\u001B\\")
+        assertEquals(2, writes.size)
+        assertEquals(longText, writes[1])
+
+        // Ignore read query (?) and invalid base64
+        buffer.processText("\u001B]52;c;?\u0007")
+        buffer.processText("\u001B]52;c;!!!not-base64!!!\u0007")
+        assertEquals(2, writes.size)
+    }
 }

@@ -43,6 +43,10 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -89,6 +93,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
 import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
@@ -126,6 +131,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 
@@ -156,12 +162,31 @@ fun TerminalScreen(
     onDuplicateActiveTab: () -> Unit = {},
     onShowConnections: () -> Unit = onCloseTerminal,
     onSetSkipDisconnectConfirm: (Boolean) -> Unit = {},
-    onSelectAdjacentTab: (Int) -> Unit = {}
+    onSelectAdjacentTab: (Int) -> Unit = {},
+    onSetOsc52ClipboardEnabled: (Boolean) -> Unit = {},
+    onRunSnippet: (CommandSnippet) -> Unit = {},
+    onSaveSnippet: (CommandSnippet) -> Unit = {},
+    onDeleteSnippet: (String) -> Unit = {},
+    onOpenSftp: () -> Unit = {},
+    onDismissSftp: () -> Unit = {},
+    onSftpNavigateTo: (String) -> Unit = {},
+    onSftpNavigateUp: () -> Unit = {},
+    onSftpRefresh: () -> Unit = {},
+    onSftpToggleShowHidden: () -> Unit = {},
+    onSftpCreateDirectory: (String) -> Unit = {},
+    onSftpDeleteEntry: (SftpFileEntry) -> Unit = {},
+    onSftpDownloadFile: (SftpFileEntry, android.net.Uri) -> Unit = { _, _ -> },
+    onSftpUploadFile: (android.net.Uri, String, Long) -> Unit = { _, _, _ -> },
+    onCancelSftpTransfer: () -> Unit = {},
+    onTogglePortForward: (String) -> Unit = {},
+    onAddLivePortForward: (PortForwardRule, Boolean) -> Unit = { _, _ -> },
+    onRemovePortForward: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusRequester = remember { FocusRequester() }
+    val searchFocusRequester = remember { FocusRequester() }
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
     val textMeasurer = rememberTextMeasurer(cacheSize = 256)
@@ -173,6 +198,31 @@ fun TerminalScreen(
     var tabPendingDisconnect by remember { mutableStateOf<TerminalTabUi?>(null) }
     var showLeaveDialog by remember { mutableStateOf(false) }
     var showNewTabPicker by remember { mutableStateOf(false) }
+    var showToolsMenu by remember { mutableStateOf(false) }
+    var showSnippetsSheet by remember { mutableStateOf(false) }
+    var showPortForwardsSheet by remember { mutableStateOf(false) }
+    var isSearchOpen by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var activeMatchIndex by remember { mutableStateOf(0) }
+
+    val searchMatches = remember(uiState.terminalLines, searchQuery, isSearchOpen) {
+        if (!isSearchOpen || searchQuery.isEmpty()) emptyList()
+        else findSearchMatches(uiState.terminalLines, searchQuery)
+    }
+
+    LaunchedEffect(searchMatches.size) {
+        if (searchMatches.isEmpty()) {
+            activeMatchIndex = 0
+        } else if (activeMatchIndex >= searchMatches.size) {
+            activeMatchIndex = searchMatches.lastIndex
+        }
+    }
+
+    LaunchedEffect(isSearchOpen) {
+        if (isSearchOpen) {
+            runCatching { searchFocusRequester.requestFocus() }
+        }
+    }
 
     val activeTab = uiState.activeTab
 
@@ -273,7 +323,7 @@ fun TerminalScreen(
     }
 
     // Keep the active terminal viewport anchored to the buffer's viewportTop (or row 0 in alt screen).
-    // Auto-scroll is paused while a text selection is active or the user scrolled up to inspect history.
+    // Auto-scroll is paused while a text selection is active, search is open, or the user scrolled up to inspect history.
     LaunchedEffect(
         uiState.isInAltScreen,
         uiState.viewportTop,
@@ -281,9 +331,10 @@ fun TerminalScreen(
         uiState.cursorRow,
         viewportSize.height,
         selection == null,
-        isUserScrolledUp
+        isUserScrolledUp,
+        isSearchOpen
     ) {
-        if (selection != null) return@LaunchedEffect
+        if (selection != null || isSearchOpen) return@LaunchedEffect
         if (!uiState.isInAltScreen && isUserScrolledUp) return@LaunchedEffect
         if (uiState.terminalLines.isNotEmpty()) {
             val lastIdx = uiState.terminalLines.lastIndex
@@ -292,6 +343,16 @@ fun TerminalScreen(
             } else {
                 val targetTop = uiState.viewportTop.coerceIn(0, lastIdx)
                 listState.scrollToItem(targetTop)
+            }
+        }
+    }
+
+    LaunchedEffect(isSearchOpen, activeMatchIndex, searchMatches) {
+        if (isSearchOpen && searchMatches.isNotEmpty()) {
+            val targetRow = searchMatches[activeMatchIndex.coerceIn(0, searchMatches.lastIndex)].row
+            if (!uiState.isInAltScreen) {
+                isUserScrolledUp = true
+                listState.animateScrollToItem(targetRow.coerceIn(0, (uiState.terminalLines.size - 1).coerceAtLeast(0)))
             }
         }
     }
@@ -326,7 +387,10 @@ fun TerminalScreen(
 
     val currentUiState by rememberUpdatedState(uiState)
     val currentCharWidthPx by rememberUpdatedState(charWidthPx)
+    val currentRowHeightPx by rememberUpdatedState(rowHeightPx)
     val currentOnUpdateFontSize by rememberUpdatedState(onUpdateFontSize)
+    val currentOnSendRawBytes by rememberUpdatedState(onSendRawBytes)
+    val currentOnSendVt100 by rememberUpdatedState(onSendVt100)
 
     // Anchor coordinates for the initial word selected on long-press
     var dragAnchorRow by remember { mutableStateOf(0) }
@@ -340,17 +404,23 @@ fun TerminalScreen(
     }
 
     // Back-gesture handling:
-    // 1. Dismiss selection/menu first
-    // 2. When any tab is connected, confirm leaving vs keeping sessions running in background
-    // 3. When disconnected, close sole tab or return to connections list
-    BackHandler(enabled = selection != null || showContextMenu) {
+    // 1. Dismiss search bar first
+    // 2. Dismiss selection/menu
+    // 3. When any tab is connected, confirm leaving vs keeping sessions running in background
+    // 4. When disconnected, close sole tab or return to connections list
+    BackHandler(enabled = isSearchOpen) {
+        isSearchOpen = false
+        searchQuery = ""
+        activeMatchIndex = 0
+    }
+    BackHandler(enabled = !isSearchOpen && (selection != null || showContextMenu)) {
         showContextMenu = false
         selection = null
     }
-    BackHandler(enabled = selection == null && !showContextMenu && uiState.connectedTabCount > 0) {
+    BackHandler(enabled = !isSearchOpen && selection == null && !showContextMenu && uiState.connectedTabCount > 0) {
         showLeaveDialog = true
     }
-    BackHandler(enabled = selection == null && !showContextMenu && uiState.connectedTabCount == 0) {
+    BackHandler(enabled = !isSearchOpen && selection == null && !showContextMenu && uiState.connectedTabCount == 0) {
         if (uiState.tabs.size <= 1) {
             activeTab?.let { onCloseTab(it.id) } ?: onCloseTerminal()
         } else {
@@ -519,22 +589,101 @@ fun TerminalScreen(
                     }
                 },
                 actions = {
-                    // Keep Screen On Toggle (FLAG_KEEP_SCREEN_ON)
-                    TextButton(
+                    // Scrollback Search Toggle
+                    IconButton(
                         onClick = {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onToggleKeepScreenOn()
+                            isSearchOpen = !isSearchOpen
+                            if (!isSearchOpen) {
+                                searchQuery = ""
+                                activeMatchIndex = 0
+                            }
                         }
                     ) {
-                        Text(
-                            text = if (uiState.keepScreenOn) "Awake: ON" else "Awake: OFF",
-                            color = if (uiState.keepScreenOn) {
-                                Color(0xFF3FB950)
-                            } else {
-                                Color(0xFF8B949E)
-                            },
-                            style = MaterialTheme.typography.labelMedium
+                        Icon(
+                            imageVector = Icons.Default.Search,
+                            contentDescription = "Search scrollback",
+                            tint = if (isSearchOpen) Color(0xFF58A6FF) else Color(0xFFC9D1D9)
                         )
+                    }
+
+                    // Tools Menu (Snippets, SFTP, Port Forwarding, Keep Screen On, OSC 52)
+                    Box {
+                        IconButton(onClick = { showToolsMenu = !showToolsMenu }) {
+                            Icon(
+                                imageVector = Icons.Default.MoreVert,
+                                contentDescription = "Terminal tools",
+                                tint = Color(0xFFC9D1D9)
+                            )
+                        }
+                        val isConnected = uiState.connectionStatus == ConnectionStatus.CONNECTED
+                        val activeTunnelCount = uiState.activePortForwards.count { it.isActive }
+                        DropdownMenu(
+                            expanded = showToolsMenu,
+                            onDismissRequest = { showToolsMenu = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Command Snippets") },
+                                leadingIcon = {
+                                    Icon(AppIcons.Code, contentDescription = null, modifier = Modifier.size(18.dp))
+                                },
+                                onClick = {
+                                    showToolsMenu = false
+                                    keyboardController?.hide()
+                                    showSnippetsSheet = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("SFTP File Browser") },
+                                leadingIcon = {
+                                    Icon(AppIcons.Folder, contentDescription = null, modifier = Modifier.size(18.dp))
+                                },
+                                enabled = isConnected,
+                                onClick = {
+                                    showToolsMenu = false
+                                    keyboardController?.hide()
+                                    onOpenSftp()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        if (activeTunnelCount > 0) "Port Forwarding ($activeTunnelCount)"
+                                        else "Port Forwarding"
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(AppIcons.SwapHoriz, contentDescription = null, modifier = Modifier.size(18.dp))
+                                },
+                                enabled = isConnected,
+                                onClick = {
+                                    showToolsMenu = false
+                                    keyboardController?.hide()
+                                    showPortForwardsSheet = true
+                                }
+                            )
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = { Text("Keep Screen On") },
+                                trailingIcon = {
+                                    Checkbox(checked = uiState.keepScreenOn, onCheckedChange = null)
+                                },
+                                onClick = {
+                                    showToolsMenu = false
+                                    onToggleKeepScreenOn()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("OSC 52 Clipboard Sync") },
+                                trailingIcon = {
+                                    Checkbox(checked = uiState.osc52ClipboardEnabled, onCheckedChange = null)
+                                },
+                                onClick = {
+                                    showToolsMenu = false
+                                    onSetOsc52ClipboardEnabled(!uiState.osc52ClipboardEnabled)
+                                }
+                            )
+                        }
                     }
 
                     // Disconnect / Close Action
@@ -567,6 +716,113 @@ fun TerminalScreen(
                     containerColor = Color(0xFF161B22)
                 )
             )
+        }
+
+        // Scrollback Search Bar
+        if (isSearchOpen) {
+            Surface(
+                color = Color(0xFF161B22),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        BasicTextField(
+                            value = searchQuery,
+                            onValueChange = {
+                                searchQuery = it
+                                activeMatchIndex = 0
+                            },
+                            singleLine = true,
+                            textStyle = TextStyle(
+                                color = Color(0xFFE6EDF3),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 13.sp
+                            ),
+                            cursorBrush = SolidColor(Color(0xFF58A6FF)),
+                            decorationBox = { inner ->
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(Color(0xFF0D1117), RoundedCornerShape(8.dp))
+                                        .border(1.dp, Color(0xFF30363D), RoundedCornerShape(8.dp))
+                                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                                ) {
+                                    if (searchQuery.isEmpty()) {
+                                        Text(
+                                            text = "Search scrollback...",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = Color(0xFF6E7681)
+                                        )
+                                    }
+                                    inner()
+                                }
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .focusRequester(searchFocusRequester)
+                        )
+                        Text(
+                            text = if (searchMatches.isEmpty()) "0/0" else "${activeMatchIndex + 1}/${searchMatches.size}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = Color(0xFF8B949E),
+                            modifier = Modifier.padding(horizontal = 4.dp)
+                        )
+                        IconButton(
+                            onClick = {
+                                if (searchMatches.isNotEmpty()) {
+                                    activeMatchIndex = (activeMatchIndex - 1 + searchMatches.size) % searchMatches.size
+                                }
+                            },
+                            enabled = searchMatches.isNotEmpty(),
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.KeyboardArrowUp,
+                                contentDescription = "Previous match",
+                                tint = if (searchMatches.isNotEmpty()) Color(0xFFC9D1D9) else Color(0xFF484F58)
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                if (searchMatches.isNotEmpty()) {
+                                    activeMatchIndex = (activeMatchIndex + 1) % searchMatches.size
+                                }
+                            },
+                            enabled = searchMatches.isNotEmpty(),
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.KeyboardArrowDown,
+                                contentDescription = "Next match",
+                                tint = if (searchMatches.isNotEmpty()) Color(0xFFC9D1D9) else Color(0xFF484F58)
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                isSearchOpen = false
+                                searchQuery = ""
+                                activeMatchIndex = 0
+                            },
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Close search",
+                                tint = Color(0xFFC9D1D9),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    HorizontalDivider(color = Color(0xFF30363D), thickness = 1.dp)
+                }
+            }
         }
 
         // Persistent Tab Bar for easy switching and launching new SSH sessions
@@ -680,6 +936,39 @@ fun TerminalScreen(
                                 }
                             }
                         },
+                        isMouseTracking = {
+                            currentUiState.connectionStatus == ConnectionStatus.CONNECTED &&
+                                currentUiState.mouseTrackingMode != MouseTrackingMode.NONE
+                        },
+                        isInAltScreen = { currentUiState.isInAltScreen },
+                        rowHeightPx = { currentRowHeightPx },
+                        onMouseTap = { offset ->
+                            val state = currentUiState
+                            val col = ((offset.x / currentCharWidthPx).toInt() + 1).coerceIn(1, state.ptyCols.coerceAtLeast(1))
+                            val row = ((offset.y / currentRowHeightPx).toInt() + 1).coerceIn(1, state.ptyRows.coerceAtLeast(1))
+                            val sgr = state.sgrMouseMode
+                            currentOnSendRawBytes(encodeMouseEvent(MOUSE_BUTTON_LEFT, col, row, isPress = true, sgrMode = sgr))
+                            currentOnSendRawBytes(encodeMouseEvent(MOUSE_BUTTON_LEFT, col, row, isPress = false, sgrMode = sgr))
+                        },
+                        onAltScrollSteps = { steps, offset ->
+                            val state = currentUiState
+                            if (state.connectionStatus != ConnectionStatus.CONNECTED) return@detectTerminalGestures
+                            val count = abs(steps).coerceIn(1, 5)
+                            if (state.mouseTrackingMode != MouseTrackingMode.NONE) {
+                                val button = if (steps > 0) MOUSE_WHEEL_UP else MOUSE_WHEEL_DOWN
+                                val col = ((offset.x / currentCharWidthPx).toInt() + 1).coerceIn(1, state.ptyCols.coerceAtLeast(1))
+                                val row = ((offset.y / currentRowHeightPx).toInt() + 1).coerceIn(1, state.ptyRows.coerceAtLeast(1))
+                                val sgr = state.sgrMouseMode
+                                repeat(count) {
+                                    currentOnSendRawBytes(encodeMouseEvent(button, col, row, isPress = true, sgrMode = sgr))
+                                }
+                            } else if (state.isInAltScreen) {
+                                val seq = if (steps > 0) "\u001B[A" else "\u001B[B"
+                                repeat(count) {
+                                    currentOnSendVt100(seq)
+                                }
+                            }
+                        },
                         onTap = {
                             if (showContextMenu) {
                                 showContextMenu = false
@@ -743,6 +1032,11 @@ fun TerminalScreen(
                 itemsIndexed(uiState.terminalLines) { index, line ->
                     val isCursorRow = (index == uiState.cursorRow) && uiState.cursorVisible
                     val selectedColRange = selection?.getSelectedColRange(index, line.text.length)
+                    val searchHighlights = if (isSearchOpen && searchMatches.isNotEmpty()) {
+                        getSearchHighlightsForRow(searchMatches, activeMatchIndex, index)
+                    } else {
+                        emptyList()
+                    }
 
                     TerminalLineRow(
                         line = line,
@@ -753,7 +1047,8 @@ fun TerminalScreen(
                         isCursorRow = isCursorRow,
                         cursorCol = uiState.cursorCol,
                         isCursorBlinkVisible = { cursorBlinkState.value },
-                        selectedColRange = selectedColRange
+                        selectedColRange = selectedColRange,
+                        searchHighlights = searchHighlights
                     )
                 }
             }
@@ -980,6 +1275,16 @@ fun TerminalScreen(
                     selection = null
                     showContextMenu = false
                 }
+            },
+            onOpenSnippets = {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                keyboardController?.hide()
+                showSnippetsSheet = true
+            },
+            onShowKeyboard = {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                focusRequester.requestFocus()
+                keyboardController?.show()
             }
         )
     }
@@ -1250,6 +1555,52 @@ fun TerminalScreen(
             }
         }
     }
+
+    if (showSnippetsSheet) {
+        SnippetsBottomSheet(
+            snippets = uiState.snippets,
+            activeProfileId = activeTab?.profile?.id,
+            activeProfileLabel = activeTab?.title ?: "Current Host",
+            onDismiss = { showSnippetsSheet = false },
+            onRunSnippet = { snippet ->
+                snapToBottomOnInput()
+                onRunSnippet(snippet)
+            },
+            onSaveSnippet = onSaveSnippet,
+            onDeleteSnippet = onDeleteSnippet
+        )
+    }
+
+    if (uiState.sftp.isOpen) {
+        SftpBrowserBottomSheet(
+            sftp = uiState.sftp,
+            onDismiss = onDismissSftp,
+            onNavigateTo = onSftpNavigateTo,
+            onNavigateUp = onSftpNavigateUp,
+            onRefresh = onSftpRefresh,
+            onToggleShowHidden = onSftpToggleShowHidden,
+            onCreateDirectory = onSftpCreateDirectory,
+            onDeleteEntry = onSftpDeleteEntry,
+            onDownloadFile = onSftpDownloadFile,
+            onUploadFile = onSftpUploadFile,
+            onCancelTransfer = onCancelSftpTransfer,
+            onInsertPath = { path ->
+                val escaped = if (path.contains(' ')) "'${path.replace("'", "'\\''")}'" else path
+                snapToBottomOnInput()
+                onSendRawBytes(escaped.toByteArray(Charsets.UTF_8))
+            }
+        )
+    }
+
+    if (showPortForwardsSheet) {
+        PortForwardsBottomSheet(
+            forwards = uiState.activePortForwards,
+            onDismiss = { showPortForwardsSheet = false },
+            onToggleForward = onTogglePortForward,
+            onAddForward = onAddLivePortForward,
+            onRemoveForward = onRemovePortForward
+        )
+    }
 }
 
 @Composable
@@ -1418,7 +1769,9 @@ private fun TouchAccessoryBar(
     onSendVt100: (String) -> Unit,
     onSendChar: (Char) -> Unit,
     onSendCtrlSignal: (Char) -> Unit,
-    onPaste: () -> Unit
+    onPaste: () -> Unit,
+    onOpenSnippets: () -> Unit = {},
+    onShowKeyboard: () -> Unit = {}
 ) {
     val scrollState = rememberScrollState()
     val barBg = Color(0xFF161B22)
@@ -1498,6 +1851,10 @@ private fun TouchAccessoryBar(
                 onClick = onCopyOrSelect
             )
             AccessoryKeyButton(label = "Paste", onClick = onPaste)
+
+            // Quick access to Snippets & Soft Keyboard (useful when mouse mode captures taps)
+            AccessoryKeyButton(label = "SNIP", onClick = onOpenSnippets)
+            AccessoryKeyButton(label = "KB", onClick = onShowKeyboard)
 
             // Navigation keys
             AccessoryKeyButton(label = "HOME", onClick = { onSendVt100("\u001B[H") })
@@ -1597,6 +1954,139 @@ private fun RepeatingAccessoryKeyButton(
     }
 }
 
+internal sealed interface HardwareKeyAction {
+    data class SendChar(val ch: Char) : HardwareKeyAction
+    data class SendVt100(val seq: String) : HardwareKeyAction
+    data class SendCtrl(val ch: Char) : HardwareKeyAction
+    data class SendRaw(val bytes: ByteArray) : HardwareKeyAction
+}
+
+internal fun mapHardwareKeyToBytes(
+    key: Key,
+    unicodeChar: Int,
+    unmodUnicodeChar: Int,
+    isCtrl: Boolean,
+    isAlt: Boolean,
+    isShift: Boolean
+): HardwareKeyAction? {
+    // Special navigation keys
+    when (key) {
+        Key.DirectionUp -> {
+            val seq = when {
+                isCtrl && isAlt -> "\u001B[1;7A"
+                isCtrl -> "\u001B[1;5A"
+                isAlt -> "\u001B[1;3A"
+                isShift -> "\u001B[1;2A"
+                else -> "\u001B[A"
+            }
+            return HardwareKeyAction.SendVt100(seq)
+        }
+        Key.DirectionDown -> {
+            val seq = when {
+                isCtrl && isAlt -> "\u001B[1;7B"
+                isCtrl -> "\u001B[1;5B"
+                isAlt -> "\u001B[1;3B"
+                isShift -> "\u001B[1;2B"
+                else -> "\u001B[B"
+            }
+            return HardwareKeyAction.SendVt100(seq)
+        }
+        Key.DirectionRight -> {
+            val seq = when {
+                isCtrl && isAlt -> "\u001B[1;7C"
+                isCtrl -> "\u001B[1;5C"
+                isAlt -> "\u001B[1;3C"
+                isShift -> "\u001B[1;2C"
+                else -> "\u001B[C"
+            }
+            return HardwareKeyAction.SendVt100(seq)
+        }
+        Key.DirectionLeft -> {
+            val seq = when {
+                isCtrl && isAlt -> "\u001B[1;7D"
+                isCtrl -> "\u001B[1;5D"
+                isAlt -> "\u001B[1;3D"
+                isShift -> "\u001B[1;2D"
+                else -> "\u001B[D"
+            }
+            return HardwareKeyAction.SendVt100(seq)
+        }
+        Key.Tab -> {
+            val seq = if (isShift) "\u001B[Z" else if (isAlt) "\u001B\t" else "\t"
+            return HardwareKeyAction.SendVt100(seq)
+        }
+        Key.Escape -> return HardwareKeyAction.SendVt100("\u001B")
+        Key.Enter, Key.NumPadEnter -> {
+            val bytes = if (isAlt) byteArrayOf(0x1B, 0x0D) else byteArrayOf(0x0D)
+            return HardwareKeyAction.SendRaw(bytes)
+        }
+        Key.Backspace -> {
+            val bytes = if (isAlt) byteArrayOf(0x1B, 0x7F) else byteArrayOf(0x7F)
+            return HardwareKeyAction.SendRaw(bytes)
+        }
+        Key.Delete -> return HardwareKeyAction.SendVt100("\u001B[3~")
+        Key.MoveHome -> return HardwareKeyAction.SendVt100("\u001B[H")
+        Key.MoveEnd -> return HardwareKeyAction.SendVt100("\u001B[F")
+        Key.PageUp -> return HardwareKeyAction.SendVt100("\u001B[5~")
+        Key.PageDown -> return HardwareKeyAction.SendVt100("\u001B[6~")
+    }
+
+    val effectiveModChar = if (unmodUnicodeChar != 0) unmodUnicodeChar else unicodeChar
+    if (isCtrl || isAlt) {
+        val ch = if (effectiveModChar != 0) {
+            effectiveModChar.toChar()
+        } else {
+            keyToAsciiLetter(key) ?: return null
+        }
+        return when {
+            isCtrl && isAlt -> {
+                val ctrlByte = AnsiTerminalBuffer.computeCtrlByte(ch)
+                HardwareKeyAction.SendRaw(byteArrayOf(0x1B, ctrlByte))
+            }
+            isCtrl -> HardwareKeyAction.SendCtrl(ch)
+            else -> {
+                val bytes = byteArrayOf(0x1B) + ch.toString().toByteArray(Charsets.UTF_8)
+                HardwareKeyAction.SendRaw(bytes)
+            }
+        }
+    }
+
+    if (unicodeChar >= 32) {
+        return HardwareKeyAction.SendChar(unicodeChar.toChar())
+    }
+    return null
+}
+
+private fun keyToAsciiLetter(key: Key): Char? = when (key) {
+    Key.A -> 'a'
+    Key.B -> 'b'
+    Key.C -> 'c'
+    Key.D -> 'd'
+    Key.E -> 'e'
+    Key.F -> 'f'
+    Key.G -> 'g'
+    Key.H -> 'h'
+    Key.I -> 'i'
+    Key.J -> 'j'
+    Key.K -> 'k'
+    Key.L -> 'l'
+    Key.M -> 'm'
+    Key.N -> 'n'
+    Key.O -> 'o'
+    Key.P -> 'p'
+    Key.Q -> 'q'
+    Key.R -> 'r'
+    Key.S -> 's'
+    Key.T -> 't'
+    Key.U -> 'u'
+    Key.V -> 'v'
+    Key.W -> 'w'
+    Key.X -> 'x'
+    Key.Y -> 'y'
+    Key.Z -> 'z'
+    else -> null
+}
+
 private fun handleHardwareKeyEvent(
     event: KeyEvent,
     onCharacterTyped: (Char) -> Unit,
@@ -1638,73 +2128,25 @@ private fun handleHardwareKeyEvent(
         return true
     }
 
-    when (event.key) {
-        Key.DirectionUp -> {
-            onSendVt100("\u001B[A")
-            return true
-        }
-        Key.DirectionDown -> {
-            onSendVt100("\u001B[B")
-            return true
-        }
-        Key.DirectionRight -> {
-            onSendVt100("\u001B[C")
-            return true
-        }
-        Key.DirectionLeft -> {
-            onSendVt100("\u001B[D")
-            return true
-        }
-        Key.Tab -> {
-            onSendVt100("\t")
-            return true
-        }
-        Key.Escape -> {
-            onSendVt100("\u001B")
-            return true
-        }
-        Key.Enter, Key.NumPadEnter -> {
-            onSendRawBytes(byteArrayOf(0x0D))
-            return true
-        }
-        Key.Backspace -> {
-            onSendRawBytes(byteArrayOf(0x7F))
-            return true
-        }
-        Key.Delete -> {
-            onSendVt100("\u001B[3~")
-            return true
-        }
-        Key.MoveHome -> {
-            onSendVt100("\u001B[H")
-            return true
-        }
-        Key.MoveEnd -> {
-            onSendVt100("\u001B[F")
-            return true
-        }
-        Key.PageUp -> {
-            onSendVt100("\u001B[5~")
-            return true
-        }
-        Key.PageDown -> {
-            onSendVt100("\u001B[6~")
-            return true
-        }
-    }
+    val native = event.nativeKeyEvent
+    val stripMask = (android.view.KeyEvent.META_CTRL_MASK or android.view.KeyEvent.META_ALT_MASK).inv()
+    val unmodUnicode = native.getUnicodeChar(native.metaState and stripMask)
+    val action = mapHardwareKeyToBytes(
+        key = event.key,
+        unicodeChar = event.utf16CodePoint,
+        unmodUnicodeChar = unmodUnicode,
+        isCtrl = event.isCtrlPressed,
+        isAlt = event.isAltPressed,
+        isShift = event.isShiftPressed
+    ) ?: return false
 
-    val codePoint = event.utf16CodePoint
-    if (event.isCtrlPressed && codePoint != 0) {
-        onSendCtrlSignal(codePoint.toChar())
-        return true
+    when (action) {
+        is HardwareKeyAction.SendChar -> onCharacterTyped(action.ch)
+        is HardwareKeyAction.SendVt100 -> onSendVt100(action.seq)
+        is HardwareKeyAction.SendCtrl -> onSendCtrlSignal(action.ch)
+        is HardwareKeyAction.SendRaw -> onSendRawBytes(action.bytes)
     }
-
-    if (codePoint >= 32) {
-        onCharacterTyped(codePoint.toChar())
-        return true
-    }
-
-    return false
+    return true
 }
 
 /**
@@ -1917,9 +2359,10 @@ private fun TerminalLineRow(
     isCursorRow: Boolean = false,
     cursorCol: Int = 0,
     isCursorBlinkVisible: () -> Boolean = { false },
-    selectedColRange: IntRange? = null
+    selectedColRange: IntRange? = null,
+    searchHighlights: List<Pair<IntRange, Boolean>> = emptyList()
 ) {
-    if (line.text.isEmpty() && line.spanStyles.isEmpty() && selectedColRange == null && !isCursorRow) {
+    if (line.text.isEmpty() && line.spanStyles.isEmpty() && selectedColRange == null && searchHighlights.isEmpty() && !isCursorRow) {
         Spacer(
             modifier = Modifier
                 .fillMaxWidth()
@@ -2046,6 +2489,23 @@ private fun TerminalLineRow(
                             maxLines = 1
                         )
                     }
+                }
+            }
+        }
+
+        // 4b. Draw search match highlights
+        for ((range, isActive) in searchHighlights) {
+            if (range.first <= range.last) {
+                val mStart = range.first.coerceAtLeast(0)
+                val mEnd = (range.last + 1).coerceAtLeast(mStart)
+                val mLeft = mStart * charWidthPx
+                val mWidth = (mEnd - mStart) * charWidthPx
+                if (mWidth > 0 && mLeft < size.width) {
+                    drawRect(
+                        color = if (isActive) Color(0xBBF0883E) else Color(0x66D29922),
+                        topLeft = Offset(mLeft, 0f),
+                        size = Size(mWidth.coerceAtMost(size.width - mLeft), rowHeight)
+                    )
                 }
             }
         }
@@ -2264,6 +2724,11 @@ private fun findPositionFromOffset(
 private suspend fun PointerInputScope.detectTerminalGestures(
     onZoomStart: () -> Unit,
     onZoom: (Float) -> Unit,
+    isMouseTracking: () -> Boolean,
+    isInAltScreen: () -> Boolean,
+    rowHeightPx: () -> Float,
+    onMouseTap: (Offset) -> Unit,
+    onAltScrollSteps: (steps: Int, pos: Offset) -> Unit,
     onTap: (Offset) -> Unit,
     onLongPressStart: (Offset) -> Unit,
     onDrag: (Offset) -> Unit,
@@ -2278,6 +2743,8 @@ private suspend fun PointerInputScope.detectTerminalGestures(
 
         var previousDistance = 0f
         var lastPointerPos = initialPos
+        var accumScrollY = 0f
+        var lastScrollY = initialPos.y
 
         val gestureType = withTimeoutOrNull(longPressTimeout) {
             while (true) {
@@ -2291,6 +2758,7 @@ private suspend fun PointerInputScope.detectTerminalGestures(
                 }
                 val dist = (change.position - initialPos).getDistance()
                 if (dist > touchSlop) {
+                    lastScrollY = change.position.y
                     return@withTimeoutOrNull "SCROLL"
                 }
             }
@@ -2298,15 +2766,20 @@ private suspend fun PointerInputScope.detectTerminalGestures(
 
         when (gestureType) {
             "TAP" -> {
-                onTap(initialPos)
+                if (isMouseTracking()) {
+                    onMouseTap(initialPos)
+                } else {
+                    onTap(initialPos)
+                }
             }
             "CANCEL" -> Unit
             "SCROLL", "ZOOM" -> {
                 if (gestureType == "ZOOM") {
                     onZoomStart()
                 }
-                // Single-finger scroll passes through unconsumed to LazyColumn;
-                // if a second finger touches down at any point, handle pinch-to-zoom.
+                // Single-finger scroll passes through unconsumed to LazyColumn in normal mode;
+                // when mouse tracking or alt screen is active, convert vertical drags into wheel/arrow events.
+                // If a second finger touches down at any point, handle pinch-to-zoom.
                 while (true) {
                     val event = awaitPointerEvent()
                     val activePointers = event.changes.filter { it.pressed }
@@ -2324,6 +2797,19 @@ private suspend fun PointerInputScope.detectTerminalGestures(
                         activePointers.forEach { it.consume() }
                     } else {
                         previousDistance = 0f
+                        if (gestureType == "SCROLL" && (isMouseTracking() || isInAltScreen())) {
+                            val change = activePointers[0]
+                            val dy = change.position.y - lastScrollY
+                            lastScrollY = change.position.y
+                            accumScrollY += dy
+                            val rowH = rowHeightPx().coerceAtLeast(12f)
+                            if (abs(accumScrollY) >= rowH) {
+                                val steps = (accumScrollY / rowH).toInt()
+                                accumScrollY -= steps * rowH
+                                onAltScrollSteps(steps, change.position)
+                            }
+                            change.consume()
+                        }
                     }
                 }
             }

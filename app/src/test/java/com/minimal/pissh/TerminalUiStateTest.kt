@@ -108,6 +108,18 @@ class TerminalUiStateTest {
         assertEquals(DEFAULT_GITHUB_REPO, state.appUpdate.githubRepo)
         assertFalse(state.appUpdate.hasToken)
         assertTrue(state.appUpdate.autoCheckEnabled)
+        assertEquals("", profile.startupCommand)
+        assertNull(profile.keyId)
+        assertTrue(profile.portForwards.isEmpty())
+        assertTrue(state.snippets.isEmpty())
+        assertTrue(state.storedKeys.isEmpty())
+        assertTrue(state.knownHosts.isEmpty())
+        assertFalse(state.sftp.isOpen)
+        assertTrue(state.activePortForwards.isEmpty())
+        assertNull(state.pendingKeyboardInteractivePrompt)
+        assertTrue(state.osc52ClipboardEnabled)
+        assertEquals(MouseTrackingMode.NONE, state.mouseTrackingMode)
+        assertFalse(state.sgrMouseMode)
     }
 
     @Test

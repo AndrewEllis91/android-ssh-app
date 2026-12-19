@@ -221,7 +221,25 @@ class MainActivity : ComponentActivity() {
                             onDuplicateActiveTab = viewModel::duplicateActiveTab,
                             onShowConnections = viewModel::showConnectionsList,
                             onSetSkipDisconnectConfirm = viewModel::setSkipDisconnectConfirm,
-                            onSelectAdjacentTab = viewModel::selectAdjacentTab
+                            onSelectAdjacentTab = viewModel::selectAdjacentTab,
+                            onSetOsc52ClipboardEnabled = viewModel::setOsc52ClipboardEnabled,
+                            onRunSnippet = viewModel::runSnippet,
+                            onSaveSnippet = viewModel::saveSnippet,
+                            onDeleteSnippet = viewModel::deleteSnippet,
+                            onOpenSftp = viewModel::openSftpBrowser,
+                            onDismissSftp = viewModel::dismissSftpBrowser,
+                            onSftpNavigateTo = viewModel::sftpNavigateTo,
+                            onSftpNavigateUp = viewModel::sftpNavigateUp,
+                            onSftpRefresh = viewModel::sftpRefresh,
+                            onSftpToggleShowHidden = viewModel::sftpToggleShowHidden,
+                            onSftpCreateDirectory = viewModel::sftpCreateDirectory,
+                            onSftpDeleteEntry = viewModel::sftpDeleteEntry,
+                            onSftpDownloadFile = viewModel::sftpDownloadFile,
+                            onSftpUploadFile = viewModel::sftpUploadFile,
+                            onCancelSftpTransfer = viewModel::cancelSftpTransfer,
+                            onTogglePortForward = viewModel::togglePortForward,
+                            onAddLivePortForward = viewModel::addLivePortForward,
+                            onRemovePortForward = viewModel::removePortForward
                         )
                     } else {
                         ConnectionScreen(
@@ -250,7 +268,15 @@ class MainActivity : ComponentActivity() {
                             onCheckForUpdate = { viewModel.checkForAppUpdate(silent = false) },
                             onDownloadUpdate = viewModel::downloadAppUpdate,
                             onCancelUpdateDownload = viewModel::cancelAppUpdateDownload,
-                            onSetUpdateError = viewModel::setAppUpdateError
+                            onSetUpdateError = viewModel::setAppUpdateError,
+                            onSetOsc52ClipboardEnabled = viewModel::setOsc52ClipboardEnabled,
+                            onGenerateEd25519Key = viewModel::generateAndSaveEd25519Key,
+                            onImportKey = viewModel::importAndSaveKey,
+                            onSaveInlineKeyToVault = viewModel::saveInlineKeyToVault,
+                            onDeleteStoredKey = viewModel::deleteStoredKey,
+                            onRefreshKnownHosts = viewModel::refreshKnownHosts,
+                            onRemoveKnownHost = viewModel::removeKnownHost,
+                            onClearAllKnownHosts = viewModel::clearAllKnownHosts
                         )
                     }
 
@@ -318,6 +344,14 @@ class MainActivity : ComponentActivity() {
                                     Text("Cancel")
                                 }
                             }
+                        )
+                    }
+
+                    val kbdPrompt = uiState.pendingKeyboardInteractivePrompt
+                    if (kbdPrompt != null) {
+                        KeyboardInteractiveAuthDialog(
+                            prompt = kbdPrompt,
+                            onRespond = viewModel::respondToKeyboardInteractivePrompt
                         )
                     }
                 }

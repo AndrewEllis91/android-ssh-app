@@ -39,6 +39,9 @@ jobs:
           fi
           chmod +x gradlew
 
+      - name: Run Unit Tests
+        run: ./gradlew testDebugUnitTest --stacktrace
+
       - name: Prepare Signing Keystore
         id: prepare_keystore
         env:

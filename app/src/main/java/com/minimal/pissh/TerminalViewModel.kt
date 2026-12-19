@@ -1,8 +1,11 @@
 package com.minimal.pissh
 
 import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -55,7 +58,10 @@ data class HostProfile(
     val password: String = "",
     val privateKey: String = "",
     val passphrase: String = "",
-    val terminalType: String = "xterm-256color"
+    val terminalType: String = "xterm-256color",
+    val startupCommand: String = "",
+    val keyId: String? = null,
+    val portForwards: List<PortForwardRule> = emptyList()
 )
 
 enum class ConnectionStatus {
@@ -73,7 +79,8 @@ data class TerminalTabUi(
     val disconnectBannerMessage: String? = null,
     val statusMessage: String? = null,
     val ctrlLatched: Boolean = false,
-    val altLatched: Boolean = false
+    val altLatched: Boolean = false,
+    val activePortForwards: List<ActivePortForward> = emptyList()
 )
 
 internal fun buildUniqueTabTitle(baseLabel: String, existingTitles: Collection<String>): String {
@@ -136,7 +143,16 @@ data class TerminalUiState(
     val viewportTop: Int = 0,
     val isInAltScreen: Boolean = false,
     val pendingHostKeyPrompt: HostKeyPrompt? = null,
-    val appUpdate: AppUpdateUiState = AppUpdateUiState()
+    val pendingKeyboardInteractivePrompt: KeyboardInteractivePrompt? = null,
+    val appUpdate: AppUpdateUiState = AppUpdateUiState(),
+    val snippets: List<CommandSnippet> = emptyList(),
+    val storedKeys: List<StoredSshKey> = emptyList(),
+    val knownHosts: List<KnownHostEntry> = emptyList(),
+    val sftp: SftpUiState = SftpUiState(),
+    val activePortForwards: List<ActivePortForward> = emptyList(),
+    val osc52ClipboardEnabled: Boolean = true,
+    val mouseTrackingMode: MouseTrackingMode = MouseTrackingMode.NONE,
+    val sgrMouseMode: Boolean = false
 ) {
     val activeTab: TerminalTabUi?
         get() = activeTabId?.let { id -> tabs.firstOrNull { it.id == id } }
@@ -248,7 +264,9 @@ data class TerminalSnapshot(
     val cursorCol: Int,
     val cursorVisible: Boolean,
     val viewportTop: Int,
-    val isInAltScreen: Boolean
+    val isInAltScreen: Boolean,
+    val mouseTrackingMode: MouseTrackingMode = MouseTrackingMode.NONE,
+    val sgrMouseMode: Boolean = false
 )
 
 data class AnsiStyle(
@@ -341,6 +359,9 @@ class AnsiTerminalBuffer(
     private var lineFeedMode = false
     private var originMode = false
     private var bracketedPasteMode = false
+    private var mouseTrackingMode = MouseTrackingMode.NONE
+    private var sgrMouseMode = false
+    private var altScrollMode = false
     private var savedCursorRow = 0
     private var savedCursorCol = 0
     private var savedStyle = DefaultAnsiStyle
@@ -370,6 +391,7 @@ class AnsiTerminalBuffer(
     private var mainPendingWrap = false
 
     var onResponse: ((ByteArray) -> Unit)? = null
+    var onClipboardWrite: ((String) -> Unit)? = null
 
     val currentCursorRow: Int
         @Synchronized get() = cursorRow
@@ -392,6 +414,15 @@ class AnsiTerminalBuffer(
     val isBracketedPaste: Boolean
         @Synchronized get() = bracketedPasteMode
 
+    val currentMouseTrackingMode: MouseTrackingMode
+        @Synchronized get() = mouseTrackingMode
+
+    val isSgrMouseMode: Boolean
+        @Synchronized get() = sgrMouseMode
+
+    val isAltScrollMode: Boolean
+        @Synchronized get() = altScrollMode
+
     val isInAltScreen: Boolean
         @Synchronized get() = inAltScreen
 
@@ -402,7 +433,9 @@ class AnsiTerminalBuffer(
         cursorCol = cursorCol,
         cursorVisible = cursorVisible,
         viewportTop = viewportTop,
-        isInAltScreen = inAltScreen
+        isInAltScreen = inAltScreen,
+        mouseTrackingMode = mouseTrackingMode,
+        sgrMouseMode = sgrMouseMode
     )
 
     @Synchronized
@@ -529,6 +562,9 @@ class AnsiTerminalBuffer(
         lineFeedMode = false
         originMode = false
         bracketedPasteMode = false
+        mouseTrackingMode = MouseTrackingMode.NONE
+        sgrMouseMode = false
+        altScrollMode = false
         savedCursorRow = 0
         savedCursorCol = 0
         savedStyle = DefaultAnsiStyle
@@ -602,8 +638,15 @@ class AnsiTerminalBuffer(
                         state = ParserState.NORMAL
                     } else if (ch == '\u001B') {
                         state = ParserState.OSC_ESC
-                    } else if (oscBuffer.length < 256) {
-                        oscBuffer.append(ch)
+                    } else {
+                        val maxOscLen = if (oscKind == ']' && (oscBuffer.length < 3 || oscBuffer.startsWith("52;"))) {
+                            131_072
+                        } else {
+                            256
+                        }
+                        if (oscBuffer.length < maxOscLen) {
+                            oscBuffer.append(ch)
+                        }
                     }
                     i++
                 }
@@ -626,9 +669,25 @@ class AnsiTerminalBuffer(
 
     private fun handleOscComplete(terminator: String) {
         if (oscKind != ']') return
-        when (oscBuffer.toString()) {
-            "10;?" -> onResponse?.invoke("\u001B]10;rgb:e6e6/eded/f3f3$terminator".toByteArray(Charsets.UTF_8))
-            "11;?" -> onResponse?.invoke("\u001B]11;rgb:0d0d/1111/1717$terminator".toByteArray(Charsets.UTF_8))
+        val oscStr = oscBuffer.toString()
+        when {
+            oscStr == "10;?" -> onResponse?.invoke("\u001B]10;rgb:e6e6/eded/f3f3$terminator".toByteArray(Charsets.UTF_8))
+            oscStr == "11;?" -> onResponse?.invoke("\u001B]11;rgb:0d0d/1111/1717$terminator".toByteArray(Charsets.UTF_8))
+            oscStr.startsWith("52;") -> {
+                val afterCode = oscStr.substring(3)
+                val semi = afterCode.indexOf(';')
+                if (semi >= 0) {
+                    val payload = afterCode.substring(semi + 1).trim()
+                    if (payload.isNotEmpty() && payload != "?") {
+                        val decoded = runCatching {
+                            java.util.Base64.getMimeDecoder().decode(payload)
+                        }.getOrNull()
+                        if (decoded != null && decoded.isNotEmpty() && decoded.size <= 65_536) {
+                            onClipboardWrite?.invoke(String(decoded, Charsets.UTF_8))
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1658,6 +1717,35 @@ class AnsiTerminalBuffer(
                                         if (enabled) enterAltScreen(saveCursor = false, clearAlt = false)
                                         else exitAltScreen(restoreCursor = false)
                                     }
+                                    1000 -> {
+                                        mouseTrackingMode = if (enabled) {
+                                            MouseTrackingMode.X10_NORMAL
+                                        } else if (mouseTrackingMode == MouseTrackingMode.X10_NORMAL) {
+                                            MouseTrackingMode.NONE
+                                        } else {
+                                            mouseTrackingMode
+                                        }
+                                    }
+                                    1002 -> {
+                                        mouseTrackingMode = if (enabled) {
+                                            MouseTrackingMode.BUTTON_EVENT
+                                        } else if (mouseTrackingMode == MouseTrackingMode.BUTTON_EVENT) {
+                                            MouseTrackingMode.NONE
+                                        } else {
+                                            mouseTrackingMode
+                                        }
+                                    }
+                                    1003 -> {
+                                        mouseTrackingMode = if (enabled) {
+                                            MouseTrackingMode.ANY_EVENT
+                                        } else if (mouseTrackingMode == MouseTrackingMode.ANY_EVENT) {
+                                            MouseTrackingMode.NONE
+                                        } else {
+                                            mouseTrackingMode
+                                        }
+                                    }
+                                    1006 -> sgrMouseMode = enabled
+                                    1007 -> altScrollMode = enabled
                                     1047 -> {
                                         if (enabled) enterAltScreen(saveCursor = false, clearAlt = true)
                                         else exitAltScreen(restoreCursor = false)
@@ -1685,6 +1773,11 @@ class AnsiTerminalBuffer(
                         7 -> if (autoWrapMode) 1 else 2
                         25 -> if (cursorVisible) 1 else 2
                         47, 1047, 1049 -> if (inAltScreen) 1 else 2
+                        1000 -> if (mouseTrackingMode == MouseTrackingMode.X10_NORMAL) 1 else 2
+                        1002 -> if (mouseTrackingMode == MouseTrackingMode.BUTTON_EVENT) 1 else 2
+                        1003 -> if (mouseTrackingMode == MouseTrackingMode.ANY_EVENT) 1 else 2
+                        1006 -> if (sgrMouseMode) 1 else 2
+                        1007 -> if (altScrollMode) 1 else 2
                         2004 -> if (bracketedPasteMode) 1 else 2
                         2026 -> if (synchronizedOutput) 1 else 2
                         else -> 0
@@ -1706,6 +1799,9 @@ class AnsiTerminalBuffer(
                     applicationCursorKeys = false
                     lineFeedMode = false
                     bracketedPasteMode = false
+                    mouseTrackingMode = MouseTrackingMode.NONE
+                    sgrMouseMode = false
+                    altScrollMode = false
                     scrollTop = 0
                     scrollBottom = rows - 1
                     currentStyle = DefaultAnsiStyle
@@ -2028,6 +2124,8 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
         var syncFlushJob: Job? = null,
         var frameFlushJob: Job? = null,
         var hostKeyDecision: CompletableDeferred<Boolean>? = null,
+        var kbdInteractiveDecision: CompletableDeferred<List<String>?>? = null,
+        var activePortForwards: List<ActivePortForward> = emptyList(),
         @Volatile var lastSnapshotPublishNs: Long = 0L,
         val snapshotPublishLock: Any = Any()
     ) {
@@ -2040,17 +2138,22 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
             disconnectBannerMessage = disconnectBannerMessage,
             statusMessage = statusMessage,
             ctrlLatched = ctrlLatched,
-            altLatched = altLatched
+            altLatched = altLatched,
+            activePortForwards = activePortForwards
         )
     }
 
     private val prefs = application.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val knownHostsFile = File(application.filesDir, "known_hosts")
     private val tabLock = Any()
     private val tabSessions = LinkedHashMap<Int, TabSession>()
     private var nextTabId = 1
     private var pendingConnectionTabId: Int? = null
     private val hostKeyPromptMutex = Mutex()
     private var pendingHostKeyTabId: Int? = null
+    private val authPromptMutex = Mutex()
+    private var pendingKbdInteractiveTabId: Int? = null
+    private var sftpTransferJob: Job? = null
 
     private val _uiState = MutableStateFlow(TerminalUiState())
     val uiState: StateFlow<TerminalUiState> = _uiState.asStateFlow()
@@ -2068,6 +2171,7 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
             ?.takeIf { isValidGithubRepo(it) }
             ?: DEFAULT_GITHUB_REPO
         val savedAutoCheckUpdates = prefs.getBoolean(KEY_AUTO_CHECK_UPDATES, true)
+        val savedOsc52Enabled = prefs.getBoolean(KEY_OSC52_CLIPBOARD_ENABLED, true)
 
         val dm = application.resources.displayMetrics
         val density = dm.density.coerceAtLeast(1f)
@@ -2085,6 +2189,7 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                 fontSizeSp = savedFontSize,
                 keepScreenOn = savedKeepScreenOn,
                 skipDisconnectConfirm = savedSkipDisconnectConfirm,
+                osc52ClipboardEnabled = savedOsc52Enabled,
                 ptyCols = estCols,
                 ptyRows = estRows,
                 ptyWidthPx = availWidthPx,
@@ -2101,11 +2206,17 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
             val loadedProfiles = loadProfiles()
             val lastSelectedId = prefs.getInt(KEY_SELECTED_PROFILE, 0)
             val selectedIdx = loadedProfiles.indexOfFirst { it.id == lastSelectedId }.let { if (it >= 0) it else 0 }
+            val loadedSnippets = loadSnippets()
+            val loadedKeys = loadStoredKeys()
+            val loadedKnownHosts = KnownHostsStore.listKnownHosts(knownHostsFile)
             _uiState.update { state ->
                 state.copy(
                     profiles = if (state.profiles.isEmpty()) loadedProfiles else state.profiles,
                     selectedProfileIndex = if (state.profiles.isEmpty()) selectedIdx else state.selectedProfileIndex,
-                    isLoadingProfiles = false
+                    isLoadingProfiles = false,
+                    snippets = loadedSnippets,
+                    storedKeys = loadedKeys,
+                    knownHosts = loadedKnownHosts
                 )
             }
         }
@@ -2147,7 +2258,8 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                     disconnectBannerMessage = activeUi.disconnectBannerMessage,
                     statusMessage = activeUi.statusMessage,
                     ctrlLatched = activeUi.ctrlLatched,
-                    altLatched = activeUi.altLatched
+                    altLatched = activeUi.altLatched,
+                    activePortForwards = activeUi.activePortForwards
                 )
             } else {
                 state.copy(tabs = tabsUi)
@@ -2173,7 +2285,9 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                         cursorCol = snap.cursorCol,
                         cursorVisible = snap.cursorVisible,
                         viewportTop = snap.viewportTop,
-                        isInAltScreen = snap.isInAltScreen
+                        isInAltScreen = snap.isInAltScreen,
+                        mouseTrackingMode = snap.mouseTrackingMode,
+                        sgrMouseMode = snap.sgrMouseMode
                     )
                 }
             }
@@ -2641,6 +2755,613 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    // --- OSC 52 Clipboard Sync ---
+
+    fun setOsc52ClipboardEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_OSC52_CLIPBOARD_ENABLED, enabled).apply()
+        _uiState.update { it.copy(osc52ClipboardEnabled = enabled) }
+    }
+
+    private fun handleRemoteClipboardWrite(text: String) {
+        if (!_uiState.value.osc52ClipboardEnabled || text.isEmpty()) return
+        viewModelScope.launch(Dispatchers.Main) {
+            runCatching {
+                val app = getApplication<Application>()
+                val clipboard = app.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                clipboard?.setPrimaryClip(ClipData.newPlainText("PiSSH Remote", text))
+            }
+        }
+    }
+
+    // --- Command Snippets ---
+
+    private fun loadSnippets(): List<CommandSnippet> {
+        if (!prefs.contains(KEY_COMMAND_SNIPPETS)) {
+            val defaults = defaultStarterSnippets()
+            prefs.edit().putString(KEY_COMMAND_SNIPPETS, serializeSnippets(defaults)).apply()
+            return defaults
+        }
+        return deserializeSnippets(prefs.getString(KEY_COMMAND_SNIPPETS, null))
+    }
+
+    fun saveSnippet(snippet: CommandSnippet) {
+        val current = _uiState.value.snippets.toMutableList()
+        val idx = current.indexOfFirst { it.id == snippet.id }
+        if (idx >= 0) {
+            current[idx] = snippet
+        } else {
+            current.add(snippet)
+        }
+        prefs.edit().putString(KEY_COMMAND_SNIPPETS, serializeSnippets(current)).apply()
+        _uiState.update { it.copy(snippets = current) }
+    }
+
+    fun deleteSnippet(snippetId: String) {
+        val updated = _uiState.value.snippets.filter { it.id != snippetId }
+        prefs.edit().putString(KEY_COMMAND_SNIPPETS, serializeSnippets(updated)).apply()
+        _uiState.update { it.copy(snippets = updated) }
+    }
+
+    fun runSnippet(snippet: CommandSnippet) {
+        val activeId = _uiState.value.activeTabId ?: return
+        val payload = if (snippet.autoExecute) {
+            if (snippet.command.endsWith("\r") || snippet.command.endsWith("\n")) {
+                snippet.command
+            } else {
+                "${snippet.command}\r"
+            }
+        } else {
+            snippet.command
+        }
+        sendRawBytesForTab(activeId, payload.toByteArray(Charsets.UTF_8))
+    }
+
+    // --- SSH Key Vault ---
+
+    private fun loadStoredKeys(): List<StoredSshKey> =
+        deserializeStoredKeys(prefs.getString(KEY_SSH_KEY_VAULT, null)) { cipher ->
+            KeyStoreCrypto.decrypt(cipher)
+        }
+
+    private fun persistStoredKeys(keys: List<StoredSshKey>) {
+        val json = serializeStoredKeys(keys) { plain ->
+            KeyStoreCrypto.encrypt(plain)
+        }
+        prefs.edit().putString(KEY_SSH_KEY_VAULT, json).apply()
+    }
+
+    fun generateAndSaveEd25519Key(
+        name: String,
+        passphrase: String,
+        comment: String,
+        onComplete: (Result<StoredSshKey>) -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.Default) {
+            val result = SshKeyGenerator.generateEd25519Key(
+                name = name,
+                passphrase = passphrase,
+                comment = comment
+            )
+            result.onSuccess { newKey ->
+                val saveRes = runCatching {
+                    val updated = _uiState.value.storedKeys + newKey
+                    persistStoredKeys(updated)
+                    _uiState.update { it.copy(storedKeys = updated) }
+                }
+                withContext(Dispatchers.Main) {
+                    if (saveRes.isSuccess) {
+                        onComplete(Result.success(newKey))
+                    } else {
+                        onComplete(Result.failure(saveRes.exceptionOrNull() ?: IllegalStateException("Failed to save key.")))
+                    }
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    onComplete(Result.failure(err))
+                }
+            }
+        }
+    }
+
+    fun importAndSaveKey(
+        name: String,
+        privateKeyPem: String,
+        passphrase: String,
+        onComplete: (Result<StoredSshKey>) -> Unit = {}
+    ) {
+        val trimmed = privateKeyPem.trim()
+        if (trimmed.isEmpty()) {
+            onComplete(Result.failure(IllegalArgumentException("Private key cannot be empty.")))
+            return
+        }
+        viewModelScope.launch(Dispatchers.Default) {
+            val info = SshKeyGenerator.inspectPrivateKey(trimmed, passphrase).getOrNull()
+            val newKey = StoredSshKey(
+                id = java.util.UUID.randomUUID().toString(),
+                name = name.trim().ifBlank { "Imported Key" },
+                privateKey = trimmed,
+                passphrase = passphrase,
+                publicKey = info?.publicKey.orEmpty(),
+                keyType = info?.keyType.orEmpty().ifBlank { "ssh-key" },
+                fingerprintSha256 = info?.fingerprintSha256.orEmpty()
+            )
+            val saveRes = runCatching {
+                val updated = _uiState.value.storedKeys + newKey
+                persistStoredKeys(updated)
+                _uiState.update { it.copy(storedKeys = updated) }
+            }
+            withContext(Dispatchers.Main) {
+                if (saveRes.isSuccess) {
+                    onComplete(Result.success(newKey))
+                } else {
+                    onComplete(Result.failure(saveRes.exceptionOrNull() ?: IllegalStateException("Failed to save key.")))
+                }
+            }
+        }
+    }
+
+    fun saveInlineKeyToVault(name: String, privateKeyPem: String, passphrase: String) {
+        importAndSaveKey(name, privateKeyPem, passphrase) { result ->
+            result.onSuccess { savedKey ->
+                _uiState.update { state ->
+                    val updatedEditing = state.editingProfile?.copy(
+                        keyId = savedKey.id,
+                        authType = AuthType.KEY
+                    )
+                    state.copy(
+                        editingProfile = updatedEditing,
+                        saveSuccessMessage = "Saved key \"${savedKey.name}\" to vault",
+                        errorMessage = null
+                    )
+                }
+                saveSuccessJob?.cancel()
+                saveSuccessJob = viewModelScope.launch {
+                    delay(2500)
+                    _uiState.update { it.copy(saveSuccessMessage = null) }
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(errorMessage = "Failed to save key: ${err.message}") }
+            }
+        }
+    }
+
+    fun deleteStoredKey(keyId: String) {
+        val updatedKeys = _uiState.value.storedKeys.filter { it.id != keyId }
+        runCatching { persistStoredKeys(updatedKeys) }
+        val updatedProfiles = _uiState.value.profiles.map { profile ->
+            if (profile.keyId == keyId) {
+                profile.copy(keyId = null).also { runCatching { saveProfileToPrefs(it) } }
+            } else {
+                profile
+            }
+        }
+        _uiState.update { state ->
+            val updatedEditing = if (state.editingProfile?.keyId == keyId) {
+                state.editingProfile.copy(keyId = null)
+            } else {
+                state.editingProfile
+            }
+            state.copy(
+                storedKeys = updatedKeys,
+                profiles = updatedProfiles,
+                editingProfile = updatedEditing,
+                statusMessage = "SSH key removed from vault"
+            )
+        }
+    }
+
+    // --- Known Hosts Manager ---
+
+    fun refreshKnownHosts() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val entries = KnownHostsStore.listKnownHosts(knownHostsFile)
+            _uiState.update { it.copy(knownHosts = entries) }
+        }
+    }
+
+    fun removeKnownHost(entry: KnownHostEntry) {
+        viewModelScope.launch(Dispatchers.IO) {
+            KnownHostsStore.removeKnownHost(knownHostsFile, entry)
+            val entries = KnownHostsStore.listKnownHosts(knownHostsFile)
+            _uiState.update { it.copy(knownHosts = entries) }
+        }
+    }
+
+    fun clearAllKnownHosts() {
+        viewModelScope.launch(Dispatchers.IO) {
+            KnownHostsStore.clearKnownHosts(knownHostsFile)
+            _uiState.update { it.copy(knownHosts = emptyList()) }
+        }
+    }
+
+    // --- Keyboard-Interactive Auth ---
+
+    fun respondToKeyboardInteractivePrompt(responses: List<String>?) {
+        val deferred = synchronized(tabLock) {
+            val targetId = pendingKbdInteractiveTabId
+            pendingKbdInteractiveTabId = null
+            targetId?.let { tabSessions[it]?.kbdInteractiveDecision }
+        }
+        deferred?.complete(responses)
+        _uiState.update { it.copy(pendingKeyboardInteractivePrompt = null) }
+    }
+
+    // --- Local Port Forwarding (-L) ---
+
+    private fun startPortForwardForTab(tabId: Int, rule: PortForwardRule) {
+        val client = boundService?.getClient(tabId) ?: return
+        viewModelScope.launch {
+            val result = client.startLocalPortForward(rule.localPort, rule.remoteHost, rule.remotePort)
+            synchronized(tabLock) {
+                val session = tabSessions[tabId] ?: return@launch
+                val updated = session.activePortForwards.map { pf ->
+                    if (pf.rule.id != rule.id) pf
+                    else result.fold(
+                        onSuccess = { boundPort ->
+                            pf.copy(boundLocalPort = boundPort, isActive = true, errorMessage = null)
+                        },
+                        onFailure = { err ->
+                            pf.copy(isActive = false, errorMessage = err.localizedMessage ?: "Failed to start tunnel")
+                        }
+                    )
+                }
+                session.activePortForwards = updated
+            }
+            publishTabListOnly()
+        }
+    }
+
+    fun togglePortForward(ruleId: String) {
+        val session = getActiveTabSession() ?: return
+        val tabId = session.id
+        val currentPf = synchronized(tabLock) {
+            session.activePortForwards.firstOrNull { it.rule.id == ruleId }
+        } ?: return
+        if (currentPf.isActive) {
+            val client = boundService?.getClient(tabId) ?: return
+            viewModelScope.launch {
+                client.stopLocalPortForward(currentPf.boundLocalPort)
+                synchronized(tabLock) {
+                    session.activePortForwards = session.activePortForwards.map { pf ->
+                        if (pf.rule.id == ruleId) pf.copy(isActive = false, errorMessage = null) else pf
+                    }
+                }
+                publishTabListOnly()
+            }
+        } else {
+            startPortForwardForTab(tabId, currentPf.rule)
+        }
+    }
+
+    fun addLivePortForward(rule: PortForwardRule, saveToProfile: Boolean) {
+        val session = getActiveTabSession() ?: return
+        val tabId = session.id
+        val error = validatePortForwardRule(rule.localPort, rule.remoteHost, rule.remotePort)
+        if (error != null) {
+            _uiState.update { it.copy(errorMessage = error) }
+            return
+        }
+        synchronized(tabLock) {
+            session.activePortForwards = session.activePortForwards + ActivePortForward(rule = rule)
+            if (saveToProfile) {
+                session.profile = session.profile.copy(portForwards = session.profile.portForwards + rule)
+            }
+        }
+        if (saveToProfile) {
+            val updatedProfile = session.profile
+            runCatching { saveProfileToPrefs(updatedProfile) }
+            _uiState.update { state ->
+                val list = state.profiles.map { if (it.id == updatedProfile.id) updatedProfile else it }
+                state.copy(profiles = list)
+            }
+        }
+        publishTabListOnly()
+        startPortForwardForTab(tabId, rule)
+    }
+
+    fun removePortForward(ruleId: String) {
+        val session = getActiveTabSession() ?: return
+        val tabId = session.id
+        val target = synchronized(tabLock) {
+            val existing = session.activePortForwards.firstOrNull { it.rule.id == ruleId }
+            session.activePortForwards = session.activePortForwards.filter { it.rule.id != ruleId }
+            existing
+        } ?: return
+        if (target.isActive) {
+            val client = boundService?.getClient(tabId)
+            viewModelScope.launch {
+                client?.stopLocalPortForward(target.boundLocalPort)
+            }
+        }
+        publishTabListOnly()
+    }
+
+    // --- SFTP File Browser & Transfers ---
+
+    fun openSftpBrowser() {
+        val activeId = _uiState.value.activeTabId ?: return
+        val client = boundService?.getClient(activeId) ?: return
+        if (!client.isConnected.value) return
+        _uiState.update { state ->
+            state.copy(
+                sftp = state.sftp.copy(
+                    isOpen = true,
+                    isLoading = true,
+                    errorMessage = null,
+                    statusMessage = null
+                )
+            )
+        }
+        val initialPath = _uiState.value.sftp.currentPath.takeIf { it.isNotBlank() }
+        viewModelScope.launch {
+            val result = client.sftpListDirectory(initialPath)
+            _uiState.update { state ->
+                if (!state.sftp.isOpen || state.activeTabId != activeId) return@update state
+                result.fold(
+                    onSuccess = { (path, entries) ->
+                        state.copy(
+                            sftp = state.sftp.copy(
+                                currentPath = path,
+                                entries = entries,
+                                isLoading = false,
+                                errorMessage = null
+                            )
+                        )
+                    },
+                    onFailure = { err ->
+                        state.copy(
+                            sftp = state.sftp.copy(
+                                isLoading = false,
+                                errorMessage = err.localizedMessage ?: "Failed to open SFTP directory"
+                            )
+                        )
+                    }
+                )
+            }
+        }
+    }
+
+    fun dismissSftpBrowser() {
+        _uiState.update { state ->
+            state.copy(sftp = state.sftp.copy(isOpen = false, errorMessage = null, statusMessage = null))
+        }
+    }
+
+    fun sftpNavigateTo(path: String) {
+        val activeId = _uiState.value.activeTabId ?: return
+        val client = boundService?.getClient(activeId) ?: return
+        _uiState.update { state ->
+            state.copy(sftp = state.sftp.copy(isLoading = true, errorMessage = null, statusMessage = null))
+        }
+        viewModelScope.launch {
+            val result = client.sftpListDirectory(path)
+            _uiState.update { state ->
+                if (state.activeTabId != activeId) return@update state
+                result.fold(
+                    onSuccess = { (resolvedPath, entries) ->
+                        state.copy(
+                            sftp = state.sftp.copy(
+                                currentPath = resolvedPath,
+                                entries = entries,
+                                isLoading = false,
+                                errorMessage = null
+                            )
+                        )
+                    },
+                    onFailure = { err ->
+                        state.copy(
+                            sftp = state.sftp.copy(
+                                isLoading = false,
+                                errorMessage = err.localizedMessage ?: "Failed to list directory"
+                            )
+                        )
+                    }
+                )
+            }
+        }
+    }
+
+    fun sftpNavigateUp() {
+        val current = _uiState.value.sftp.currentPath.trimEnd('/')
+        if (current.isEmpty() || current == "/") return
+        val parent = current.substringBeforeLast('/', missingDelimiterValue = "/").ifBlank { "/" }
+        sftpNavigateTo(parent)
+    }
+
+    fun sftpRefresh() {
+        val current = _uiState.value.sftp.currentPath
+        sftpNavigateTo(current)
+    }
+
+    fun sftpToggleShowHidden() {
+        _uiState.update { state ->
+            state.copy(sftp = state.sftp.copy(showHidden = !state.sftp.showHidden))
+        }
+    }
+
+    fun sftpCreateDirectory(name: String) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty() || trimmed.contains('/')) {
+            _uiState.update { it.copy(sftp = it.sftp.copy(errorMessage = "Enter a valid folder name.")) }
+            return
+        }
+        val activeId = _uiState.value.activeTabId ?: return
+        val client = boundService?.getClient(activeId) ?: return
+        val baseDir = _uiState.value.sftp.currentPath.ifBlank { "/" }
+        val target = if (baseDir == "/") "/$trimmed" else "$baseDir/$trimmed"
+        viewModelScope.launch {
+            val result = client.sftpMakeDir(target)
+            result.onSuccess {
+                _uiState.update { it.copy(sftp = it.sftp.copy(statusMessage = "Created folder \"$trimmed\"", errorMessage = null)) }
+                sftpRefresh()
+            }.onFailure { err ->
+                _uiState.update { it.copy(sftp = it.sftp.copy(errorMessage = err.localizedMessage ?: "Failed to create folder")) }
+            }
+        }
+    }
+
+    fun sftpDeleteEntry(entry: SftpFileEntry) {
+        val activeId = _uiState.value.activeTabId ?: return
+        val client = boundService?.getClient(activeId) ?: return
+        viewModelScope.launch {
+            val result = client.sftpDelete(entry.fullPath, entry.isDirectory)
+            result.onSuccess {
+                _uiState.update { it.copy(sftp = it.sftp.copy(statusMessage = "Deleted \"${entry.name}\"", errorMessage = null)) }
+                sftpRefresh()
+            }.onFailure { err ->
+                _uiState.update { it.copy(sftp = it.sftp.copy(errorMessage = err.localizedMessage ?: "Failed to delete entry")) }
+            }
+        }
+    }
+
+    fun sftpDownloadFile(entry: SftpFileEntry, destUri: Uri) {
+        val activeId = _uiState.value.activeTabId ?: return
+        val client = boundService?.getClient(activeId) ?: return
+        val resolver = getApplication<Application>().contentResolver
+        sftpTransferJob?.cancel()
+        sftpTransferJob = viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { state ->
+                state.copy(
+                    sftp = state.sftp.copy(
+                        isTransferring = true,
+                        transferLabel = "Downloading ${entry.name}",
+                        transferredBytes = 0L,
+                        totalBytes = entry.sizeBytes,
+                        errorMessage = null,
+                        statusMessage = null
+                    )
+                )
+            }
+            val result = runCatching {
+                resolver.openOutputStream(destUri)?.use { out ->
+                    client.sftpDownload(
+                        remotePath = entry.fullPath,
+                        outputStream = out,
+                        totalBytesHint = entry.sizeBytes,
+                        onProgress = { done, total ->
+                            _uiState.update { state ->
+                                state.copy(
+                                    sftp = state.sftp.copy(
+                                        transferredBytes = done,
+                                        totalBytes = total
+                                    )
+                                )
+                            }
+                        }
+                    ).getOrThrow()
+                } ?: error("Unable to open destination file.")
+            }
+            _uiState.update { state ->
+                result.fold(
+                    onSuccess = { bytes ->
+                        state.copy(
+                            sftp = state.sftp.copy(
+                                isTransferring = false,
+                                transferLabel = "",
+                                statusMessage = "Downloaded ${entry.name} (${formatByteSize(bytes)})",
+                                errorMessage = null
+                            )
+                        )
+                    },
+                    onFailure = { err ->
+                        state.copy(
+                            sftp = state.sftp.copy(
+                                isTransferring = false,
+                                transferLabel = "",
+                                errorMessage = if (err is CancellationException) "Download cancelled" else (err.localizedMessage ?: "Download failed")
+                            )
+                        )
+                    }
+                )
+            }
+        }
+    }
+
+    fun sftpUploadFile(sourceUri: Uri, fileName: String, fileSize: Long) {
+        val activeId = _uiState.value.activeTabId ?: return
+        val client = boundService?.getClient(activeId) ?: return
+        val baseDir = _uiState.value.sftp.currentPath.ifBlank { "/" }
+        val safeName = fileName.trim().ifBlank { "upload.bin" }
+        val remotePath = if (baseDir == "/") "/$safeName" else "$baseDir/$safeName"
+        val resolver = getApplication<Application>().contentResolver
+        sftpTransferJob?.cancel()
+        sftpTransferJob = viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { state ->
+                state.copy(
+                    sftp = state.sftp.copy(
+                        isTransferring = true,
+                        transferLabel = "Uploading $safeName",
+                        transferredBytes = 0L,
+                        totalBytes = fileSize,
+                        errorMessage = null,
+                        statusMessage = null
+                    )
+                )
+            }
+            val result = runCatching {
+                resolver.openInputStream(sourceUri)?.use { input ->
+                    client.sftpUpload(
+                        inputStream = input,
+                        remotePath = remotePath,
+                        totalBytes = fileSize,
+                        onProgress = { done, total ->
+                            _uiState.update { state ->
+                                state.copy(
+                                    sftp = state.sftp.copy(
+                                        transferredBytes = done,
+                                        totalBytes = total
+                                    )
+                                )
+                            }
+                        }
+                    ).getOrThrow()
+                } ?: error("Unable to open selected file.")
+            }
+            _uiState.update { state ->
+                result.fold(
+                    onSuccess = { bytes ->
+                        state.copy(
+                            sftp = state.sftp.copy(
+                                isTransferring = false,
+                                transferLabel = "",
+                                statusMessage = "Uploaded $safeName (${formatByteSize(bytes)})",
+                                errorMessage = null
+                            )
+                        )
+                    },
+                    onFailure = { err ->
+                        state.copy(
+                            sftp = state.sftp.copy(
+                                isTransferring = false,
+                                transferLabel = "",
+                                errorMessage = if (err is CancellationException) "Upload cancelled" else (err.localizedMessage ?: "Upload failed")
+                            )
+                        )
+                    }
+                )
+            }
+            if (result.isSuccess) {
+                sftpRefresh()
+            }
+        }
+    }
+
+    fun cancelSftpTransfer() {
+        val activeId = _uiState.value.activeTabId
+        activeId?.let { boundService?.getClient(it)?.cancelSftpTransfer() }
+        sftpTransferJob?.cancel()
+        sftpTransferJob = null
+        _uiState.update { state ->
+            state.copy(
+                sftp = state.sftp.copy(
+                    isTransferring = false,
+                    transferLabel = "",
+                    statusMessage = "Transfer cancelled"
+                )
+            )
+        }
+    }
+
     fun moveProfile(fromIndex: Int, toIndex: Int) {
         val currentList = _uiState.value.profiles.toMutableList()
         if (fromIndex !in currentList.indices || toIndex !in currentList.indices || fromIndex == toIndex) return
@@ -2788,20 +3509,26 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
         }
         val activeSession = getActiveTabSession() ?: return
         val tabId = activeSession.id
-        val deferred = synchronized(tabLock) {
+        val (hostKeyDeferred, kbdDeferred) = synchronized(tabLock) {
             activeSession.connectJob?.cancel()
             activeSession.connectJob = null
             if (pendingHostKeyTabId == tabId) {
                 pendingHostKeyTabId = null
+            }
+            if (pendingKbdInteractiveTabId == tabId) {
+                pendingKbdInteractiveTabId = null
             }
             activeSession.connectionStatus = ConnectionStatus.DISCONNECTED
             activeSession.statusMessage = null
             activeSession.disconnectBannerMessage = "Reconnect cancelled"
             val d = activeSession.hostKeyDecision
             activeSession.hostKeyDecision = null
-            d
+            val k = activeSession.kbdInteractiveDecision
+            activeSession.kbdInteractiveDecision = null
+            d to k
         }
-        deferred?.complete(false)
+        hostKeyDeferred?.complete(false)
+        kbdDeferred?.complete(null)
         boundService?.getClient(tabId)?.cancelPendingConnect()
         val tabsUi = synchronized(tabLock) { buildTabUiListLocked() }
         _uiState.update { state ->
@@ -2810,6 +3537,7 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                 connectionStatus = if (state.activeTabId == tabId) ConnectionStatus.DISCONNECTED else state.connectionStatus,
                 connectingProfileId = null,
                 pendingHostKeyPrompt = null,
+                pendingKeyboardInteractivePrompt = null,
                 statusMessage = if (state.activeTabId == tabId) null else state.statusMessage,
                 disconnectBannerMessage = if (state.isTerminalOpen && state.activeTabId == tabId) "Reconnect cancelled" else state.disconnectBannerMessage
             )
@@ -2888,13 +3616,17 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                 statusMessage = uiSnapshot.statusMessage,
                 ctrlLatched = uiSnapshot.ctrlLatched,
                 altLatched = uiSnapshot.altLatched,
+                activePortForwards = uiSnapshot.activePortForwards,
+                sftp = if (state.activeTabId != tabId) SftpUiState() else state.sftp,
                 errorMessage = null,
                 terminalLines = snap.lines,
                 cursorRow = snap.cursorRow,
                 cursorCol = snap.cursorCol,
                 cursorVisible = snap.cursorVisible,
                 viewportTop = snap.viewportTop,
-                isInAltScreen = snap.isInAltScreen
+                isInAltScreen = snap.isInAltScreen,
+                mouseTrackingMode = snap.mouseTrackingMode,
+                sgrMouseMode = snap.sgrMouseMode
             )
         }
     }
@@ -2968,19 +3700,36 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
 
         return when (profile.authType) {
             AuthType.KEY -> {
-                if (profile.privateKey.isBlank()) {
-                    _uiState.update {
-                        it.copy(
-                            connectingProfileId = null,
-                            errorMessage = "Please provide an OpenSSH private key (ed25519 or rsa)."
-                        )
+                if (!profile.keyId.isNullOrBlank()) {
+                    val stored = _uiState.value.storedKeys.firstOrNull { it.id == profile.keyId }
+                    if (stored == null) {
+                        _uiState.update {
+                            it.copy(
+                                connectingProfileId = null,
+                                errorMessage = "Selected vault SSH key was not found. Please pick or import a key."
+                            )
+                        }
+                        return null
                     }
-                    return null
+                    AuthMethod.PublicKey(
+                        privateKeyPem = stored.privateKey,
+                        passphrase = stored.passphrase.takeIf { it.isNotEmpty() }
+                    )
+                } else {
+                    if (profile.privateKey.isBlank()) {
+                        _uiState.update {
+                            it.copy(
+                                connectingProfileId = null,
+                                errorMessage = "Please provide an OpenSSH private key (ed25519 or rsa)."
+                            )
+                        }
+                        return null
+                    }
+                    AuthMethod.PublicKey(
+                        privateKeyPem = profile.privateKey,
+                        passphrase = profile.passphrase.takeIf { it.isNotEmpty() }
+                    )
                 }
-                AuthMethod.PublicKey(
-                    privateKeyPem = profile.privateKey,
-                    passphrase = profile.passphrase.takeIf { it.isNotEmpty() }
-                )
             }
             AuthType.PASSWORD -> {
                 if (profile.password.isEmpty()) {
@@ -3048,6 +3797,9 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
             val buffer = AnsiTerminalBuffer(maxLines = 2000, initialCols = cols, initialRows = rows).apply {
                 onResponse = { responseBytes ->
                     sendRawBytesForTab(tabId, responseBytes)
+                }
+                onClipboardWrite = { text ->
+                    handleRemoteClipboardWrite(text)
                 }
             }
             session = TabSession(
@@ -3146,7 +3898,7 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
         val heightPx = state.ptyHeightPx
         val tabId = session.id
 
-        val deferredToCancel = synchronized(tabLock) {
+        val (deferredToCancel, kbdToCancel) = synchronized(tabLock) {
             session.connectJob?.cancel()
             session.syncFlushJob?.cancel()
             session.frameFlushJob?.cancel()
@@ -3159,9 +3911,12 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
             session.lastPtyHeightPx = heightPx
             val d = session.hostKeyDecision
             session.hostKeyDecision = null
-            d
+            val k = session.kbdInteractiveDecision
+            session.kbdInteractiveDecision = null
+            d to k
         }
         deferredToCancel?.complete(false)
+        kbdToCancel?.complete(null)
 
         val client = service.getOrCreateClient(tabId)
         client.cancelPendingConnect()
@@ -3219,7 +3974,6 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
     ) {
         val tabId = session.id
         val appContext = getApplication<Application>()
-        val knownHostsFile = File(appContext.filesDir, "known_hosts")
         val config = SshConnectionConfig(
             host = profile.host,
             port = profile.port,
@@ -3262,6 +4016,38 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                         false
                     }
                 }
+            },
+            keyboardInteractivePrompter = { prompt ->
+                runBlocking {
+                    try {
+                        authPromptMutex.withLock {
+                            val deferred = CompletableDeferred<List<String>?>()
+                            synchronized(tabLock) {
+                                if (tabSessions[tabId] !== session) return@withLock null
+                                session.kbdInteractiveDecision = deferred
+                                pendingKbdInteractiveTabId = tabId
+                            }
+                            _uiState.update { it.copy(pendingKeyboardInteractivePrompt = prompt) }
+                            try {
+                                deferred.await()
+                            } catch (_: CancellationException) {
+                                null
+                            } finally {
+                                synchronized(tabLock) {
+                                    if (session.kbdInteractiveDecision === deferred) {
+                                        session.kbdInteractiveDecision = null
+                                    }
+                                    if (pendingKbdInteractiveTabId == tabId) {
+                                        pendingKbdInteractiveTabId = null
+                                    }
+                                }
+                                _uiState.update { it.copy(pendingKeyboardInteractivePrompt = null) }
+                            }
+                        }
+                    } catch (_: CancellationException) {
+                        null
+                    }
+                }
             }
         )
 
@@ -3289,12 +4075,15 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                         session.disconnectBannerMessage = null
                         session.statusMessage = null
                         session.hasUnreadOutput = false
+                        session.activePortForwards = profile.portForwards.map { ActivePortForward(rule = it) }
                         val pendingMatch = (pendingConnectionTabId == tabId)
                         if (pendingMatch) {
                             pendingConnectionTabId = null
                         }
                         pendingMatch
                     }
+
+                    refreshKnownHosts()
 
                     if (wasPending) {
                         selectTab(tabId)
@@ -3304,21 +4093,43 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                                 isCreatingNewProfile = false,
                                 editingProfile = null,
                                 connectingProfileId = null,
-                                pendingHostKeyPrompt = null
+                                pendingHostKeyPrompt = null,
+                                pendingKeyboardInteractivePrompt = null
                             )
                         }
                     } else {
                         publishTabListOnly()
                     }
+
+                    // Auto-start configured local port forwards (-L)
+                    for (rule in profile.portForwards) {
+                        if (rule.autoStart) {
+                            startPortForwardForTab(tabId, rule)
+                        }
+                    }
+
+                    // Run optional startup command after shell initializes
+                    val startupCmd = profile.startupCommand.trim()
+                    if (startupCmd.isNotEmpty()) {
+                        viewModelScope.launch {
+                            delay(250L)
+                            if (client.isConnected.value) {
+                                client.sendCommand(startupCmd)
+                            }
+                        }
+                    }
                 }.onFailure { err ->
                     val message = err.localizedMessage ?: err.javaClass.simpleName
                     if (removeOnFailure) {
-                        val deferred = synchronized(tabLock) {
+                        val (deferred, kbdDeferred) = synchronized(tabLock) {
                             if (pendingConnectionTabId == tabId) {
                                 pendingConnectionTabId = null
                             }
                             if (pendingHostKeyTabId == tabId) {
                                 pendingHostKeyTabId = null
+                            }
+                            if (pendingKbdInteractiveTabId == tabId) {
+                                pendingKbdInteractiveTabId = null
                             }
                             session.streamCollectJob?.cancel()
                             session.disconnectCollectJob?.cancel()
@@ -3327,9 +4138,12 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                             tabSessions.remove(tabId)
                             val d = session.hostKeyDecision
                             session.hostKeyDecision = null
-                            d
+                            val k = session.kbdInteractiveDecision
+                            session.kbdInteractiveDecision = null
+                            d to k
                         }
                         deferred?.complete(false)
+                        kbdDeferred?.complete(null)
                         service.removeClient(tabId)
                         val tabsUi = synchronized(tabLock) { buildTabUiListLocked() }
                         _uiState.update { current ->
@@ -3338,6 +4152,7 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                                 connectingProfileId = null,
                                 statusMessage = null,
                                 pendingHostKeyPrompt = null,
+                                pendingKeyboardInteractivePrompt = null,
                                 errorMessage = "Connection failed: $message"
                             )
                         }
@@ -3345,6 +4160,9 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                         val tabsUi = synchronized(tabLock) {
                             if (pendingHostKeyTabId == tabId) {
                                 pendingHostKeyTabId = null
+                            }
+                            if (pendingKbdInteractiveTabId == tabId) {
+                                pendingKbdInteractiveTabId = null
                             }
                             session.connectionStatus = ConnectionStatus.DISCONNECTED
                             session.statusMessage = null
@@ -3359,6 +4177,7 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                                 connectingProfileId = null,
                                 statusMessage = if (isActive) null else current.statusMessage,
                                 pendingHostKeyPrompt = null,
+                                pendingKeyboardInteractivePrompt = null,
                                 disconnectBannerMessage = if (isActive) "Connection failed: $message" else current.disconnectBannerMessage
                             )
                         }
@@ -3388,6 +4207,7 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
         val tabsUi: List<TerminalTabUi>
         val removedSession: TabSession?
         val deferredToCancel: CompletableDeferred<Boolean>?
+        val kbdDeferredToCancel: CompletableDeferred<List<String>?>?
 
         synchronized(tabLock) {
             val allIds = tabSessions.keys.toList()
@@ -3398,6 +4218,9 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
             if (pendingHostKeyTabId == tabId) {
                 pendingHostKeyTabId = null
             }
+            if (pendingKbdInteractiveTabId == tabId) {
+                pendingKbdInteractiveTabId = null
+            }
             // Cancel collectors and jobs BEFORE closing/removing the client so no spurious disconnect banner is emitted
             removedSession.connectJob?.cancel()
             removedSession.streamCollectJob?.cancel()
@@ -3406,12 +4229,19 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
             removedSession.frameFlushJob?.cancel()
             deferredToCancel = removedSession.hostKeyDecision
             removedSession.hostKeyDecision = null
+            kbdDeferredToCancel = removedSession.kbdInteractiveDecision
+            removedSession.kbdInteractiveDecision = null
 
             nextActiveId = nextActiveTabIdAfterClose(allIds, tabId, currentActiveId)
             tabsUi = buildTabUiListLocked()
         }
 
         deferredToCancel?.complete(false)
+        kbdDeferredToCancel?.complete(null)
+        if (currentActiveId == tabId) {
+            sftpTransferJob?.cancel()
+            sftpTransferJob = null
+        }
         boundService?.removeClient(tabId)
 
         if (nextActiveId == null) {
@@ -3427,7 +4257,10 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                     disconnectBannerMessage = null,
                     statusMessage = null,
                     errorMessage = null,
-                    pendingHostKeyPrompt = null
+                    pendingHostKeyPrompt = null,
+                    pendingKeyboardInteractivePrompt = null,
+                    sftp = SftpUiState(),
+                    activePortForwards = emptyList()
                 )
             }
         } else if (_uiState.value.isTerminalOpen) {
@@ -3438,7 +4271,8 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                     tabs = tabsUi,
                     activeTabId = nextActiveId,
                     connectingProfileId = null,
-                    pendingHostKeyPrompt = null
+                    pendingHostKeyPrompt = null,
+                    pendingKeyboardInteractivePrompt = null
                 )
             }
         }
@@ -3456,6 +4290,7 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
             tabSessions.clear()
             pendingConnectionTabId = null
             pendingHostKeyTabId = null
+            pendingKbdInteractiveTabId = null
             for (session in removedSessions) {
                 session.connectJob?.cancel()
                 session.streamCollectJob?.cancel()
@@ -3464,13 +4299,18 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                 session.frameFlushJob?.cancel()
             }
         }
+        sftpTransferJob?.cancel()
+        sftpTransferJob = null
         for (session in removedSessions) {
-            val d = synchronized(tabLock) {
+            val (d, k) = synchronized(tabLock) {
                 val tmp = session.hostKeyDecision
                 session.hostKeyDecision = null
-                tmp
+                val tmpK = session.kbdInteractiveDecision
+                session.kbdInteractiveDecision = null
+                tmp to tmpK
             }
             d?.complete(false)
+            k?.complete(null)
             boundService?.removeClient(session.id)
         }
         boundService?.disconnectAll()
@@ -3486,7 +4326,10 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                 disconnectBannerMessage = null,
                 statusMessage = null,
                 errorMessage = null,
-                pendingHostKeyPrompt = null
+                pendingHostKeyPrompt = null,
+                pendingKeyboardInteractivePrompt = null,
+                sftp = SftpUiState(),
+                activePortForwards = emptyList()
             )
         }
     }
@@ -3503,8 +4346,13 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
             session.altLatched = false
             session.statusMessage = null
             session.disconnectBannerMessage = reason ?: "Remote host closed the connection"
+            session.activePortForwards = session.activePortForwards.map { it.copy(isActive = false) }
             tabsUi = buildTabUiListLocked()
             activeMatches = (_uiState.value.activeTabId == tabId)
+        }
+        if (activeMatches) {
+            sftpTransferJob?.cancel()
+            sftpTransferJob = null
         }
         _uiState.update { state ->
             if (activeMatches && state.isTerminalOpen) {
@@ -3515,6 +4363,9 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                     altLatched = false,
                     statusMessage = null,
                     pendingHostKeyPrompt = null,
+                    pendingKeyboardInteractivePrompt = null,
+                    sftp = SftpUiState(),
+                    activePortForwards = state.activePortForwards.map { it.copy(isActive = false) },
                     disconnectBannerMessage = reason ?: "Remote host closed the connection"
                 )
             } else {
@@ -3535,10 +4386,13 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                     session.altLatched = false
                     session.statusMessage = null
                     session.disconnectBannerMessage = "Disconnected from notification"
+                    session.activePortForwards = session.activePortForwards.map { it.copy(isActive = false) }
                 }
             }
             tabsUi = buildTabUiListLocked()
         }
+        sftpTransferJob?.cancel()
+        sftpTransferJob = null
         _uiState.update { state ->
             val activeUi = state.activeTabId?.let { id -> tabsUi.firstOrNull { it.id == id } }
             if (activeUi != null && state.isTerminalOpen) {
@@ -3549,12 +4403,18 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                     altLatched = activeUi.altLatched,
                     statusMessage = activeUi.statusMessage,
                     disconnectBannerMessage = activeUi.disconnectBannerMessage,
-                    pendingHostKeyPrompt = null
+                    pendingHostKeyPrompt = null,
+                    pendingKeyboardInteractivePrompt = null,
+                    sftp = SftpUiState(),
+                    activePortForwards = activeUi.activePortForwards
                 )
             } else {
                 state.copy(
                     tabs = tabsUi,
-                    pendingHostKeyPrompt = null
+                    pendingHostKeyPrompt = null,
+                    pendingKeyboardInteractivePrompt = null,
+                    sftp = SftpUiState(),
+                    activePortForwards = emptyList()
                 )
             }
         }
@@ -3813,7 +4673,10 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                     password = KeyStoreCrypto.decrypt(prefs.getString("${prefix}password", "") ?: ""),
                     privateKey = KeyStoreCrypto.decrypt(prefs.getString("${prefix}privateKey", "") ?: ""),
                     passphrase = KeyStoreCrypto.decrypt(prefs.getString("${prefix}passphrase", "") ?: ""),
-                    terminalType = prefs.getString("${prefix}terminalType", def.terminalType) ?: def.terminalType
+                    terminalType = prefs.getString("${prefix}terminalType", def.terminalType) ?: def.terminalType,
+                    startupCommand = prefs.getString("${prefix}startupCommand", "") ?: "",
+                    keyId = prefs.getString("${prefix}keyId", null)?.takeIf { it.isNotBlank() },
+                    portForwards = deserializePortForwards(prefs.getString("${prefix}portForwards", null))
                 )
             }
         }
@@ -3853,7 +4716,10 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
             password = KeyStoreCrypto.decrypt(prefs.getString("${prefix}password", "") ?: ""),
             privateKey = KeyStoreCrypto.decrypt(prefs.getString("${prefix}privateKey", "") ?: ""),
             passphrase = KeyStoreCrypto.decrypt(prefs.getString("${prefix}passphrase", "") ?: ""),
-            terminalType = prefs.getString("${prefix}terminalType", defaultDef.terminalType) ?: defaultDef.terminalType
+            terminalType = prefs.getString("${prefix}terminalType", defaultDef.terminalType) ?: defaultDef.terminalType,
+            startupCommand = prefs.getString("${prefix}startupCommand", "") ?: "",
+            keyId = prefs.getString("${prefix}keyId", null)?.takeIf { it.isNotBlank() },
+            portForwards = deserializePortForwards(prefs.getString("${prefix}portForwards", null))
         )
     }
 
@@ -3869,6 +4735,9 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
             .putString("${prefix}privateKey", KeyStoreCrypto.encrypt(profile.privateKey))
             .putString("${prefix}passphrase", KeyStoreCrypto.encrypt(profile.passphrase))
             .putString("${prefix}terminalType", profile.terminalType.ifBlank { "xterm-256color" })
+            .putString("${prefix}startupCommand", profile.startupCommand.trim())
+            .putString("${prefix}keyId", profile.keyId?.takeIf { it.isNotBlank() } ?: "")
+            .putString("${prefix}portForwards", serializePortForwards(profile.portForwards))
             .putInt(KEY_SELECTED_PROFILE, profile.id)
 
         val currentIds = getStoredProfileIds().toMutableList()
@@ -3891,6 +4760,9 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
         editor.remove("${prefix}privateKey")
         editor.remove("${prefix}passphrase")
         editor.remove("${prefix}terminalType")
+        editor.remove("${prefix}startupCommand")
+        editor.remove("${prefix}keyId")
+        editor.remove("${prefix}portForwards")
 
         val currentIds = getStoredProfileIds().filter { it != profileId }
         editor.putString(KEY_PROFILE_IDS, currentIds.joinToString(","))
@@ -3903,17 +4775,21 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
             tabSessions.clear()
             pendingConnectionTabId = null
             pendingHostKeyTabId = null
+            pendingKbdInteractiveTabId = null
             all
         }
         for (session in sessions) {
             session.hostKeyDecision?.complete(false)
             session.hostKeyDecision = null
+            session.kbdInteractiveDecision?.complete(null)
+            session.kbdInteractiveDecision = null
             session.connectJob?.cancel()
             session.streamCollectJob?.cancel()
             session.disconnectCollectJob?.cancel()
             session.syncFlushJob?.cancel()
             session.frameFlushJob?.cancel()
         }
+        sftpTransferJob?.cancel()
         saveSuccessJob?.cancel()
         updateJob?.cancel()
         super.onCleared()
@@ -3931,6 +4807,9 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
         private const val KEY_GITHUB_UPDATE_TOKEN = "github_update_token"
         private const val KEY_AUTO_CHECK_UPDATES = "github_auto_check_updates"
         private const val KEY_LAST_UPDATE_CHECK_MS = "github_last_update_check_ms"
+        private const val KEY_COMMAND_SNIPPETS = "command_snippets_json"
+        private const val KEY_SSH_KEY_VAULT = "ssh_key_vault_json"
+        private const val KEY_OSC52_CLIPBOARD_ENABLED = "osc52_clipboard_enabled"
         private const val AUTO_CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L
         private const val FRAME_INTERVAL_NS = 16_000_000L
         const val MIN_FONT_SIZE_SP = 8f
