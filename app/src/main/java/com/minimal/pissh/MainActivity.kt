@@ -212,7 +212,16 @@ class MainActivity : ComponentActivity() {
                             onCancelConnect = viewModel::cancelConnect,
                             onCloseTerminal = viewModel::closeTerminal,
                             onMinimizeToBackground = { moveTaskToBack(true) },
-                            onDisconnect = viewModel::disconnect
+                            onDisconnect = viewModel::disconnect,
+                            onSelectTab = viewModel::selectTab,
+                            onCloseTab = viewModel::closeTab,
+                            onDisconnectTab = viewModel::disconnectTab,
+                            onDisconnectAllTabs = viewModel::disconnectAllTabs,
+                            onConnectProfileInNewTab = viewModel::connectProfileInNewTab,
+                            onDuplicateActiveTab = viewModel::duplicateActiveTab,
+                            onShowConnections = viewModel::showConnectionsList,
+                            onSetSkipDisconnectConfirm = viewModel::setSkipDisconnectConfirm,
+                            onSelectAdjacentTab = viewModel::selectAdjacentTab
                         )
                     } else {
                         ConnectionScreen(
@@ -230,7 +239,9 @@ class MainActivity : ComponentActivity() {
                             onConnect = viewModel::connect,
                             onCancelConnect = viewModel::cancelConnect,
                             onShowError = viewModel::setErrorMessage,
-                            onToggleKeepScreenOn = viewModel::toggleKeepScreenOn
+                            onToggleKeepScreenOn = viewModel::toggleKeepScreenOn,
+                            onReturnToTerminal = viewModel::returnToTerminal,
+                            onSetSkipDisconnectConfirm = viewModel::setSkipDisconnectConfirm
                         )
                     }
 
@@ -310,7 +321,7 @@ class MainActivity : ComponentActivity() {
             unbindService(serviceConnection)
             isServiceBound = false
         }
-        if (viewModel.uiState.value.connectionStatus != ConnectionStatus.CONNECTED) {
+        if (viewModel.uiState.value.connectedTabCount == 0) {
             stopService(Intent(this, SshForegroundService::class.java))
         }
         super.onDestroy()

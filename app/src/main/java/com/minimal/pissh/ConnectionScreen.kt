@@ -11,6 +11,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -27,8 +28,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -51,6 +55,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -122,7 +127,9 @@ fun ConnectionScreen(
     onCancelConnect: () -> Unit = {},
     onShowError: (String) -> Unit = {},
     onToggleKeepScreenOn: () -> Unit = {},
-    onDismissSaveSuccess: () -> Unit = {}
+    onDismissSaveSuccess: () -> Unit = {},
+    onReturnToTerminal: (Int?) -> Unit = {},
+    onSetSkipDisconnectConfirm: (Boolean) -> Unit = {}
 ) {
     Box(modifier = Modifier.fillMaxSize()) {
         if (uiState.isEditorOpen) {
@@ -135,7 +142,8 @@ fun ConnectionScreen(
                 onConnect = onConnect,
                 onCancelConnect = onCancelConnect,
                 onShowError = onShowError,
-                onToggleKeepScreenOn = onToggleKeepScreenOn
+                onToggleKeepScreenOn = onToggleKeepScreenOn,
+                onSetSkipDisconnectConfirm = onSetSkipDisconnectConfirm
             )
         } else {
             ConnectionListScreen(
@@ -146,7 +154,9 @@ fun ConnectionScreen(
                 onCancelConnect = onCancelConnect,
                 onDeleteProfile = onDeleteProfile,
                 onMoveProfileUp = onMoveProfileUp,
-                onMoveProfileDown = onMoveProfileDown
+                onMoveProfileDown = onMoveProfileDown,
+                onReturnToTerminal = onReturnToTerminal,
+                onSetSkipDisconnectConfirm = onSetSkipDisconnectConfirm
             )
         }
 
@@ -189,13 +199,20 @@ private fun ConnectionListScreen(
     onCancelConnect: () -> Unit,
     onDeleteProfile: (Int) -> Unit,
     onMoveProfileUp: (Int) -> Unit,
-    onMoveProfileDown: (Int) -> Unit
+    onMoveProfileDown: (Int) -> Unit,
+    onReturnToTerminal: (Int?) -> Unit,
+    onSetSkipDisconnectConfirm: (Boolean) -> Unit
 ) {
     val haptics = LocalHapticFeedback.current
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
 
     var isReorderMode by remember { mutableStateOf(false) }
+    var showOverflowMenu by remember { mutableStateOf(false) }
     var profilePendingDelete by remember { mutableStateOf<HostProfile?>(null) }
+
+    val openCountsByProfileId = remember(uiState.tabs) {
+        uiState.tabs.groupingBy { it.profile.id }.eachCount()
+    }
 
     Scaffold(
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
@@ -209,6 +226,28 @@ private fun ConnectionListScreen(
                     )
                 },
                 actions = {
+                    if (uiState.tabs.isNotEmpty()) {
+                        FilledTonalButton(
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onReturnToTerminal(null)
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.height(36.dp)
+                        ) {
+                            Icon(
+                                imageVector = AppIcons.Terminal,
+                                contentDescription = "Return to terminal",
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = "${uiState.tabs.size}",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
                     if (uiState.profiles.size > 1) {
                         IconButton(onClick = {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -218,6 +257,35 @@ private fun ConnectionListScreen(
                                 imageVector = AppIcons.SwapVert,
                                 contentDescription = if (isReorderMode) "Exit Reorder Mode" else "Reorder Connections",
                                 tint = if (isReorderMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Box {
+                        IconButton(onClick = { showOverflowMenu = !showOverflowMenu }) {
+                            Icon(
+                                imageVector = Icons.Default.MoreVert,
+                                contentDescription = "More options",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showOverflowMenu,
+                            onDismissRequest = { showOverflowMenu = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text("Confirm before disconnecting")
+                                },
+                                trailingIcon = {
+                                    Checkbox(
+                                        checked = !uiState.skipDisconnectConfirm,
+                                        onCheckedChange = null
+                                    )
+                                },
+                                onClick = {
+                                    onSetSkipDisconnectConfirm(!uiState.skipDisconnectConfirm)
+                                    showOverflowMenu = false
+                                }
                             )
                         }
                     }
@@ -250,6 +318,23 @@ private fun ConnectionListScreen(
             contentPadding = PaddingValues(start = 16.dp, top = 8.dp, end = 16.dp, bottom = 96.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            // Active Terminal Tabs Banner (when sessions are open in the background)
+            if (uiState.tabs.isNotEmpty()) {
+                item(key = "active_tabs_banner") {
+                    ActiveSessionsCard(
+                        tabs = uiState.tabs,
+                        onOpenTab = { tabId ->
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onReturnToTerminal(tabId)
+                        },
+                        onResume = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onReturnToTerminal(null)
+                        }
+                    )
+                }
+            }
+
             // Status / Error Banners
             if (!uiState.errorMessage.isNullOrBlank()) {
                 item(key = "error_banner") {
@@ -362,9 +447,9 @@ private fun ConnectionListScreen(
                     items = uiState.profiles,
                     key = { _, profile -> profile.id }
                 ) { index, profile ->
-                    val isThisConnecting = uiState.connectionStatus == ConnectionStatus.CONNECTING &&
-                        uiState.connectingProfileId == profile.id
-                    val isAnyConnecting = uiState.connectionStatus == ConnectionStatus.CONNECTING
+                    val isThisConnecting = uiState.connectingProfileId == profile.id
+                    val isAnyConnecting = uiState.connectingProfileId != null
+                    val openTabCount = openCountsByProfileId[profile.id] ?: 0
 
                     ConnectionListItemCard(
                         profile = profile,
@@ -373,6 +458,7 @@ private fun ConnectionListScreen(
                         isReorderMode = isReorderMode,
                         isConnecting = isThisConnecting,
                         isAnyConnecting = isAnyConnecting,
+                        openTabCount = openTabCount,
                         onEdit = { onEditProfile(profile.id) },
                         onConnect = { onConnectProfile(profile.id) },
                         onCancelConnect = onCancelConnect,
@@ -435,6 +521,112 @@ private fun ConnectionListScreen(
  * overflow menu (Move Up, Move Down, Delete), reorder buttons, and "Edit" / "Connect" buttons.
  */
 @Composable
+private fun ActiveSessionsCard(
+    tabs: List<TerminalTabUi>,
+    onOpenTab: (Int) -> Unit,
+    onResume: () -> Unit
+) {
+    ElevatedCard(
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.elevatedCardColors(
+            containerColor = MaterialTheme.colorScheme.secondaryContainer
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = AppIcons.Terminal,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "Active Terminal Tabs (${tabs.size})",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                TextButton(onClick = onResume) {
+                    Text(
+                        text = "Resume",
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                items(tabs, key = { it.id }) { tab ->
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.clickable { onOpenTab(tab.id) }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            when (tab.connectionStatus) {
+                                ConnectionStatus.CONNECTED -> {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .background(Color(0xFF3FB950), CircleShape)
+                                    )
+                                }
+                                ConnectionStatus.CONNECTING -> {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(10.dp),
+                                        strokeWidth = 1.5.dp,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                ConnectionStatus.DISCONNECTED -> {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .background(MaterialTheme.colorScheme.error, CircleShape)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = tab.title,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ConnectionListItemCard(
     profile: HostProfile,
     canMoveUp: Boolean,
@@ -442,6 +634,7 @@ private fun ConnectionListItemCard(
     isReorderMode: Boolean,
     isConnecting: Boolean,
     isAnyConnecting: Boolean,
+    openTabCount: Int = 0,
     onEdit: () -> Unit,
     onConnect: () -> Unit,
     onCancelConnect: () -> Unit,
@@ -507,6 +700,22 @@ private fun ConnectionListItemCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                }
+
+                // Open tab count badge
+                if (openTabCount > 0) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer
+                    ) {
+                        Text(
+                            text = "$openTabCount open",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
                 }
 
                 // Auth Pill Badge
@@ -777,7 +986,8 @@ private fun ConnectionEditorScreen(
     onConnect: () -> Unit,
     onCancelConnect: () -> Unit,
     onShowError: (String) -> Unit,
-    onToggleKeepScreenOn: () -> Unit
+    onToggleKeepScreenOn: () -> Unit,
+    onSetSkipDisconnectConfirm: (Boolean) -> Unit
 ) {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
@@ -1376,6 +1586,35 @@ private fun ConnectionEditorScreen(
                                 onToggleKeepScreenOn()
                             },
                             thumbContent = if (uiState.keepScreenOn) {
+                                { Icon(Icons.Default.Check, contentDescription = null, Modifier.size(12.dp)) }
+                            } else null
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Confirm Before Disconnecting",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = "Show a confirmation dialog when disconnecting an active tab",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = !uiState.skipDisconnectConfirm,
+                            onCheckedChange = { shouldConfirm ->
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onSetSkipDisconnectConfirm(!shouldConfirm)
+                            },
+                            thumbContent = if (!uiState.skipDisconnectConfirm) {
                                 { Icon(Icons.Default.Check, contentDescription = null, Modifier.size(12.dp)) }
                             } else null
                         )

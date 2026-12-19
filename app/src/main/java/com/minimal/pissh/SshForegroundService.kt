@@ -15,9 +15,11 @@ import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
 
 class SshForegroundService : Service() {
 
@@ -28,40 +30,78 @@ class SshForegroundService : Service() {
     private val binder = LocalBinder()
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-    val sshClient = SshClient()
+    private val clients = ConcurrentHashMap<Int, SshClient>()
+    private val clientStateJobs = ConcurrentHashMap<Int, Job>()
+    private val hostLabels = ConcurrentHashMap<Int, String>()
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var currentHostname: String = "Raspberry Pi"
     private var isForegroundStarted: Boolean = false
 
-    var onUserDisconnectAction: (() -> Unit)? = null
+    var onUserDisconnectAllAction: (() -> Unit)? = null
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-
-        // Observe SSH session state so if the network drops, the service stops itself cleanly
-        serviceScope.launch {
-            sshClient.isConnected.collect { connected ->
-                if (!connected && isForegroundStarted) {
-                    stopSessionForeground()
-                }
-            }
-        }
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
 
+    fun getOrCreateClient(tabId: Int): SshClient {
+        clients[tabId]?.let { return it }
+        val newClient = SshClient()
+        val existing = clients.putIfAbsent(tabId, newClient)
+        if (existing != null) {
+            newClient.close()
+            return existing
+        }
+        val job = serviceScope.launch {
+            newClient.isConnected.collect {
+                refreshForegroundState()
+            }
+        }
+        clientStateJobs[tabId] = job
+        return newClient
+    }
+
+    fun getClient(tabId: Int): SshClient? = clients[tabId]
+
+    fun setSessionLabel(tabId: Int, label: String) {
+        if (label.isNotBlank()) {
+            hostLabels[tabId] = label
+            if (isForegroundStarted) {
+                refreshForegroundState()
+            }
+        }
+    }
+
+    fun removeClient(tabId: Int) {
+        clientStateJobs.remove(tabId)?.cancel()
+        hostLabels.remove(tabId)
+        clients.remove(tabId)?.close()
+        refreshForegroundState()
+    }
+
+    fun disconnectAll() {
+        clients.values.toList().forEach { it.disconnect() }
+        stopSessionForeground()
+    }
+
+    fun hasConnectedSessions(): Boolean = clients.values.any { it.isConnected.value }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START_SESSION -> {
+                val tabId = intent.getIntExtra(EXTRA_TAB_ID, -1)
                 val host = intent.getStringExtra(EXTRA_HOSTNAME)?.ifBlank { "Raspberry Pi" } ?: "Raspberry Pi"
+                if (tabId >= 0) {
+                    hostLabels[tabId] = host
+                }
                 startSessionForeground(host)
             }
             ACTION_DISCONNECT -> {
-                onUserDisconnectAction?.invoke()
-                sshClient.disconnect()
-                stopSessionForeground()
+                onUserDisconnectAllAction?.invoke()
+                disconnectAll()
             }
         }
         return START_NOT_STICKY
@@ -70,7 +110,8 @@ class SshForegroundService : Service() {
     fun startSessionForeground(hostname: String) {
         currentHostname = hostname
         acquireWakeLock()
-        val notification = buildNotification(hostname)
+        val connectedIds = clients.entries.filter { it.value.isConnected.value }.map { it.key }
+        val notification = buildNotificationForActiveSessions(connectedIds, hostname)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 NOTIFICATION_ID,
@@ -90,6 +131,21 @@ class SshForegroundService : Service() {
             stopForeground(STOP_FOREGROUND_REMOVE)
         }
         stopSelf()
+    }
+
+    private fun refreshForegroundState() {
+        val connectedIds = clients.entries.filter { it.value.isConnected.value }.map { it.key }
+        if (connectedIds.isEmpty()) {
+            if (isForegroundStarted) {
+                stopSessionForeground()
+            }
+        } else if (isForegroundStarted) {
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            manager.notify(
+                NOTIFICATION_ID,
+                buildNotificationForActiveSessions(connectedIds, currentHostname)
+            )
+        }
     }
 
     private fun acquireWakeLock() {
@@ -118,13 +174,16 @@ class SshForegroundService : Service() {
             "Active SSH Session",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Keeps the active SSH connection alive while switching apps"
+            description = "Keeps active SSH connections alive while switching apps"
             setShowBadge(false)
         }
         manager.createNotificationChannel(channel)
     }
 
-    private fun buildNotification(hostname: String): Notification {
+    private fun buildNotificationForActiveSessions(
+        connectedIds: List<Int>,
+        fallbackHostname: String
+    ): Notification {
         val openAppIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -145,10 +204,24 @@ class SshForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val isMultiple = connectedIds.size > 1
+        val title = if (isMultiple) {
+            "${connectedIds.size} Active SSH Sessions"
+        } else {
+            val singleLabel = connectedIds.firstOrNull()?.let { hostLabels[it] } ?: fallbackHostname
+            "SSH Session Active — Connected to $singleLabel"
+        }
+        val text = if (isMultiple) {
+            "Tap to switch terminals"
+        } else {
+            "Tap to return to terminal"
+        }
+        val actionLabel = if (isMultiple) "Disconnect All" else "Disconnect"
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
-            .setContentTitle("SSH Session Active — Connected to $hostname")
-            .setContentText("Tap to return to terminal")
+            .setContentTitle(title)
+            .setContentText(text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
@@ -156,22 +229,30 @@ class SshForegroundService : Service() {
             .setContentIntent(contentPendingIntent)
             .addAction(
                 android.R.drawable.ic_menu_close_clear_cancel,
-                "Disconnect",
+                actionLabel,
                 disconnectPendingIntent
             )
             .build()
     }
 
+    private fun closeAllClients() {
+        clientStateJobs.values.toList().forEach { it.cancel() }
+        clientStateJobs.clear()
+        hostLabels.clear()
+        clients.values.toList().forEach { it.close() }
+        clients.clear()
+    }
+
     override fun onTaskRemoved(rootIntent: Intent?) {
         // Zero background idle drain when user swipes the app away
-        sshClient.disconnect()
+        closeAllClients()
         stopSessionForeground()
         super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
         releaseWakeLock()
-        sshClient.close()
+        closeAllClients()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -182,5 +263,6 @@ class SshForegroundService : Service() {
         const val ACTION_START_SESSION = "com.minimal.pissh.action.START_SESSION"
         const val ACTION_DISCONNECT = "com.minimal.pissh.action.DISCONNECT"
         const val EXTRA_HOSTNAME = "extra_hostname"
+        const val EXTRA_TAB_ID = "extra_tab_id"
     }
 }

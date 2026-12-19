@@ -98,6 +98,78 @@ class TerminalUiStateTest {
         assertFalse(state.altLatched)
         assertNull(state.disconnectBannerMessage)
         assertNull(state.pendingHostKeyPrompt)
+        assertTrue(state.tabs.isEmpty())
+        assertNull(state.activeTabId)
+        assertNull(state.activeTab)
+        assertEquals(0, state.connectedTabCount)
+        assertFalse(state.skipDisconnectConfirm)
+    }
+
+    @Test
+    fun `activeTab and connectedTabCount reflect multi-tab state`() {
+        val profileA = HostProfile(id = 1, label = "Pi A", host = "10.0.0.1")
+        val profileB = HostProfile(id = 2, label = "Pi B", host = "10.0.0.2")
+        val tab1 = TerminalTabUi(id = 1, profile = profileA, title = "Pi A", connectionStatus = ConnectionStatus.CONNECTED)
+        val tab2 = TerminalTabUi(id = 2, profile = profileB, title = "Pi B", connectionStatus = ConnectionStatus.DISCONNECTED)
+        val tab3 = TerminalTabUi(id = 3, profile = profileA, title = "Pi A (2)", connectionStatus = ConnectionStatus.CONNECTED)
+
+        val state = TerminalUiState(
+            profiles = listOf(profileA, profileB),
+            selectedProfileIndex = 0,
+            isTerminalOpen = true,
+            tabs = listOf(tab1, tab2, tab3),
+            activeTabId = 2
+        )
+
+        assertEquals(tab2, state.activeTab)
+        assertEquals(2, state.connectedTabCount)
+        assertEquals("Pi B", state.activeProfile.label)
+    }
+
+    @Test
+    fun `activeProfile prefers editingProfile over activeTab and falls back to selected profile when terminal closed`() {
+        val profileA = HostProfile(id = 1, label = "Pi A", host = "10.0.0.1")
+        val profileB = HostProfile(id = 2, label = "Pi B", host = "10.0.0.2")
+        val draft = HostProfile(id = 99, label = "Draft", host = "10.0.0.99")
+        val tab = TerminalTabUi(id = 10, profile = profileB, title = "Pi B", connectionStatus = ConnectionStatus.CONNECTED)
+
+        val editingState = TerminalUiState(
+            profiles = listOf(profileA, profileB),
+            selectedProfileIndex = 0,
+            isTerminalOpen = true,
+            editingProfile = draft,
+            tabs = listOf(tab),
+            activeTabId = 10
+        )
+        assertEquals("Draft", editingState.activeProfile.label)
+
+        val listState = TerminalUiState(
+            profiles = listOf(profileA, profileB),
+            selectedProfileIndex = 0,
+            isTerminalOpen = false,
+            tabs = listOf(tab),
+            activeTabId = 10
+        )
+        assertEquals("Pi A", listState.activeProfile.label)
+    }
+
+    @Test
+    fun `buildUniqueTabTitle appends suffixes reuses gaps and falls back when blank`() {
+        assertEquals("Pi", buildUniqueTabTitle("Pi", emptyList()))
+        assertEquals("Pi (2)", buildUniqueTabTitle("Pi", listOf("Pi")))
+        assertEquals("Pi (3)", buildUniqueTabTitle("Pi", listOf("Pi", "Pi (2)")))
+        assertEquals("Pi (2)", buildUniqueTabTitle("Pi", listOf("Pi", "Pi (3)")))
+        assertEquals("Terminal", buildUniqueTabTitle("   ", emptyList()))
+        assertEquals("Terminal (2)", buildUniqueTabTitle("", listOf("Terminal")))
+    }
+
+    @Test
+    fun `nextActiveTabIdAfterClose selects expected neighbor or preserves inactive active tab`() {
+        assertEquals(3, nextActiveTabIdAfterClose(listOf(1, 2, 3), closedTabId = 2, currentActiveTabId = 2))
+        assertEquals(2, nextActiveTabIdAfterClose(listOf(1, 2, 3), closedTabId = 3, currentActiveTabId = 3))
+        assertNull(nextActiveTabIdAfterClose(listOf(1), closedTabId = 1, currentActiveTabId = 1))
+        assertEquals(1, nextActiveTabIdAfterClose(listOf(1, 2, 3), closedTabId = 3, currentActiveTabId = 1))
+        assertEquals(3, nextActiveTabIdAfterClose(listOf(1, 2, 3), closedTabId = 1, currentActiveTabId = 3))
     }
 }
 

@@ -27,6 +27,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.ByteBuffer
@@ -62,6 +64,46 @@ enum class ConnectionStatus {
     CONNECTED
 }
 
+data class TerminalTabUi(
+    val id: Int,
+    val profile: HostProfile,
+    val title: String,
+    val connectionStatus: ConnectionStatus = ConnectionStatus.DISCONNECTED,
+    val hasUnreadOutput: Boolean = false,
+    val disconnectBannerMessage: String? = null,
+    val statusMessage: String? = null,
+    val ctrlLatched: Boolean = false,
+    val altLatched: Boolean = false
+)
+
+internal fun buildUniqueTabTitle(baseLabel: String, existingTitles: Collection<String>): String {
+    val base = baseLabel.trim().ifBlank { "Terminal" }
+    if (base !in existingTitles) return base
+    var suffix = 2
+    while ("$base ($suffix)" in existingTitles) {
+        suffix++
+    }
+    return "$base ($suffix)"
+}
+
+internal fun nextActiveTabIdAfterClose(
+    tabIds: List<Int>,
+    closedTabId: Int,
+    currentActiveTabId: Int?
+): Int? {
+    val closedIndex = tabIds.indexOf(closedTabId)
+    val remaining = tabIds.filter { it != closedTabId }
+    if (remaining.isEmpty()) return null
+    if (currentActiveTabId != null && currentActiveTabId != closedTabId && currentActiveTabId in remaining) {
+        return currentActiveTabId
+    }
+    return if (closedIndex >= 0) {
+        remaining[closedIndex.coerceAtMost(remaining.lastIndex)]
+    } else {
+        remaining.last()
+    }
+}
+
 data class TerminalUiState(
     val profiles: List<HostProfile> = emptyList(),
     val isLoadingProfiles: Boolean = false,
@@ -72,6 +114,9 @@ data class TerminalUiState(
     val connectingProfileId: Int? = null,
     val connectionStatus: ConnectionStatus = ConnectionStatus.DISCONNECTED,
     val isTerminalOpen: Boolean = false,
+    val tabs: List<TerminalTabUi> = emptyList(),
+    val activeTabId: Int? = null,
+    val skipDisconnectConfirm: Boolean = false,
     val statusMessage: String? = null,
     val errorMessage: String? = null,
     val disconnectBannerMessage: String? = null,
@@ -92,10 +137,18 @@ data class TerminalUiState(
     val isInAltScreen: Boolean = false,
     val pendingHostKeyPrompt: HostKeyPrompt? = null
 ) {
+    val activeTab: TerminalTabUi?
+        get() = activeTabId?.let { id -> tabs.firstOrNull { it.id == id } }
+
+    val connectedTabCount: Int
+        get() = tabs.count { it.connectionStatus == ConnectionStatus.CONNECTED }
+
     val activeProfile: HostProfile
-        get() = editingProfile ?: profiles.getOrElse(selectedProfileIndex) {
-            HostProfile(0, "New Connection", "", 22, "pi", AuthType.KEY)
-        }
+        get() = editingProfile
+            ?: (if (isTerminalOpen) activeTab?.profile else null)
+            ?: profiles.getOrElse(selectedProfileIndex) {
+                HostProfile(0, "New Connection", "", 22, "pi", AuthType.KEY)
+            }
 }
 
 /**
@@ -1953,31 +2006,61 @@ class AnsiTerminalBuffer(
 
 class TerminalViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val prefs = application.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    private val terminalBuffer = AnsiTerminalBuffer(maxLines = 2000).apply {
-        onResponse = { responseBytes ->
-            sendRawBytes(responseBytes)
-        }
+    private class TabSession(
+        val id: Int,
+        var profile: HostProfile,
+        var title: String,
+        val buffer: AnsiTerminalBuffer,
+        var connectionStatus: ConnectionStatus = ConnectionStatus.DISCONNECTED,
+        var disconnectBannerMessage: String? = null,
+        var statusMessage: String? = null,
+        var ctrlLatched: Boolean = false,
+        var altLatched: Boolean = false,
+        var hasUnreadOutput: Boolean = false,
+        var lastPtyCols: Int = 80,
+        var lastPtyRows: Int = 24,
+        var lastPtyWidthPx: Int = 0,
+        var lastPtyHeightPx: Int = 0,
+        var connectJob: Job? = null,
+        var streamCollectJob: Job? = null,
+        var disconnectCollectJob: Job? = null,
+        var syncFlushJob: Job? = null,
+        var frameFlushJob: Job? = null,
+        var hostKeyDecision: CompletableDeferred<Boolean>? = null,
+        @Volatile var lastSnapshotPublishNs: Long = 0L,
+        val snapshotPublishLock: Any = Any()
+    ) {
+        fun toUi(): TerminalTabUi = TerminalTabUi(
+            id = id,
+            profile = profile,
+            title = title,
+            connectionStatus = connectionStatus,
+            hasUnreadOutput = hasUnreadOutput,
+            disconnectBannerMessage = disconnectBannerMessage,
+            statusMessage = statusMessage,
+            ctrlLatched = ctrlLatched,
+            altLatched = altLatched
+        )
     }
+
+    private val prefs = application.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val tabLock = Any()
+    private val tabSessions = LinkedHashMap<Int, TabSession>()
+    private var nextTabId = 1
+    private var pendingConnectionTabId: Int? = null
+    private val hostKeyPromptMutex = Mutex()
+    private var pendingHostKeyTabId: Int? = null
 
     private val _uiState = MutableStateFlow(TerminalUiState())
     val uiState: StateFlow<TerminalUiState> = _uiState.asStateFlow()
 
     private var boundService: SshForegroundService? = null
-    private var streamCollectJob: Job? = null
-    private var disconnectCollectJob: Job? = null
-    private var syncFlushJob: Job? = null
-    private var frameFlushJob: Job? = null
-    private var connectJob: Job? = null
-    private var hostKeyDecision: CompletableDeferred<Boolean>? = null
-    private val snapshotPublishLock = Any()
-    @Volatile
-    private var lastSnapshotPublishNs = 0L
 
     init {
         val savedFontSize = prefs.getFloat(KEY_FONT_SIZE_SP, 12f)
             .coerceIn(MIN_FONT_SIZE_SP, MAX_FONT_SIZE_SP)
         val savedKeepScreenOn = prefs.getBoolean(KEY_KEEP_SCREEN_ON, false)
+        val savedSkipDisconnectConfirm = prefs.getBoolean(KEY_SKIP_DISCONNECT_CONFIRM, false)
 
         val dm = application.resources.displayMetrics
         val density = dm.density.coerceAtLeast(1f)
@@ -1988,13 +2071,13 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
         val availHeightPx = (dm.heightPixels - (120f * density).toInt()).coerceAtLeast(200)
         val estCols = (availWidthPx / approxCharWidthPx).toInt().coerceIn(20, 500)
         val estRows = (availHeightPx / approxCharHeightPx).toInt().coerceIn(5, 200)
-        terminalBuffer.resize(estCols, estRows)
 
         _uiState.update {
             it.copy(
                 isLoadingProfiles = true,
                 fontSizeSp = savedFontSize,
                 keepScreenOn = savedKeepScreenOn,
+                skipDisconnectConfirm = savedSkipDisconnectConfirm,
                 ptyCols = estCols,
                 ptyRows = estRows,
                 ptyWidthPx = availWidthPx,
@@ -2016,78 +2099,136 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    private fun publishTerminalSnapshot() {
-        synchronized(snapshotPublishLock) {
-            val snap = terminalBuffer.captureSnapshot()
-            lastSnapshotPublishNs = System.nanoTime()
-            _uiState.update {
-                it.copy(
-                    terminalLines = snap.lines,
-                    cursorRow = snap.cursorRow,
-                    cursorCol = snap.cursorCol,
-                    cursorVisible = snap.cursorVisible,
-                    viewportTop = snap.viewportTop,
-                    isInAltScreen = snap.isInAltScreen
+    private fun buildTabUiListLocked(): List<TerminalTabUi> = tabSessions.values.map { it.toUi() }
+
+    private fun getActiveTabSession(): TabSession? {
+        val activeId = _uiState.value.activeTabId ?: return null
+        return synchronized(tabLock) { tabSessions[activeId] }
+    }
+
+    private fun getTabSession(tabId: Int): TabSession? =
+        synchronized(tabLock) { tabSessions[tabId] }
+
+    private fun publishTabListOnly() {
+        val tabsUi = synchronized(tabLock) { buildTabUiListLocked() }
+        _uiState.update { state ->
+            val activeUi = state.activeTabId?.let { id -> tabsUi.firstOrNull { it.id == id } }
+            if (activeUi != null && state.isTerminalOpen) {
+                state.copy(
+                    tabs = tabsUi,
+                    connectionStatus = activeUi.connectionStatus,
+                    disconnectBannerMessage = activeUi.disconnectBannerMessage,
+                    statusMessage = activeUi.statusMessage,
+                    ctrlLatched = activeUi.ctrlLatched,
+                    altLatched = activeUi.altLatched
                 )
+            } else {
+                state.copy(tabs = tabsUi)
             }
         }
     }
 
-    fun attachService(service: SshForegroundService) {
-        boundService = service
-        service.onUserDisconnectAction = {
-            onDisconnected("Disconnected from notification")
+    private fun publishTerminalSnapshot(tabId: Int) {
+        val session = getTabSession(tabId) ?: return
+        synchronized(session.snapshotPublishLock) {
+            if (_uiState.value.activeTabId != tabId) return
+            val snap = session.buffer.captureSnapshot()
+            session.lastSnapshotPublishNs = System.nanoTime()
+            val tabsUi = synchronized(tabLock) { buildTabUiListLocked() }
+            _uiState.update { state ->
+                if (state.activeTabId != tabId) {
+                    state.copy(tabs = tabsUi)
+                } else {
+                    state.copy(
+                        tabs = tabsUi,
+                        terminalLines = snap.lines,
+                        cursorRow = snap.cursorRow,
+                        cursorCol = snap.cursorCol,
+                        cursorVisible = snap.cursorVisible,
+                        viewportTop = snap.viewportTop,
+                        isInAltScreen = snap.isInAltScreen
+                    )
+                }
+            }
         }
+    }
 
-        streamCollectJob?.cancel()
-        streamCollectJob = viewModelScope.launch(Dispatchers.Default) {
-            service.sshClient.incomingBytes.collect { bytes ->
-                val inSync = terminalBuffer.processBytes(bytes)
+    private fun attachCollectorsForTab(service: SshForegroundService, session: TabSession) {
+        val client = service.getClient(session.id) ?: return
+        val tabId = session.id
+
+        session.streamCollectJob?.cancel()
+        session.streamCollectJob = viewModelScope.launch(Dispatchers.Default) {
+            client.incomingBytes.collect { bytes ->
+                val inSync = session.buffer.processBytes(bytes)
+                val isActive = _uiState.value.activeTabId == tabId && _uiState.value.isTerminalOpen
+                if (!isActive) {
+                    val shouldNotify = synchronized(tabLock) {
+                        if (tabSessions[tabId] === session && !session.hasUnreadOutput) {
+                            session.hasUnreadOutput = true
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (shouldNotify) {
+                        publishTabListOnly()
+                    }
+                    return@collect
+                }
                 if (inSync) {
-                    if (syncFlushJob?.isActive != true) {
-                        syncFlushJob = viewModelScope.launch(Dispatchers.Default) {
+                    if (session.syncFlushJob?.isActive != true) {
+                        session.syncFlushJob = viewModelScope.launch(Dispatchers.Default) {
                             delay(50)
-                            publishTerminalSnapshot()
+                            publishTerminalSnapshot(tabId)
                         }
                     }
                 } else {
-                    syncFlushJob?.cancel()
-                    val elapsedNs = System.nanoTime() - lastSnapshotPublishNs
+                    session.syncFlushJob?.cancel()
+                    val elapsedNs = System.nanoTime() - session.lastSnapshotPublishNs
                     if (elapsedNs >= FRAME_INTERVAL_NS) {
-                        frameFlushJob?.cancel()
-                        publishTerminalSnapshot()
-                    } else if (frameFlushJob?.isActive != true) {
+                        session.frameFlushJob?.cancel()
+                        publishTerminalSnapshot(tabId)
+                    } else if (session.frameFlushJob?.isActive != true) {
                         val remainingMs = ((FRAME_INTERVAL_NS - elapsedNs) / 1_000_000L).coerceIn(1L, 16L)
-                        frameFlushJob = viewModelScope.launch(Dispatchers.Default) {
+                        session.frameFlushJob = viewModelScope.launch(Dispatchers.Default) {
                             delay(remainingMs)
-                            publishTerminalSnapshot()
+                            publishTerminalSnapshot(tabId)
                         }
                     }
                 }
             }
         }
 
-        disconnectCollectJob?.cancel()
-        disconnectCollectJob = viewModelScope.launch {
-            service.sshClient.disconnectReason.collect { reason ->
-                onDisconnected(reason ?: "Remote host closed the connection")
+        session.disconnectCollectJob?.cancel()
+        session.disconnectCollectJob = viewModelScope.launch {
+            client.disconnectReason.collect { reason ->
+                onTabDisconnected(tabId, reason ?: "Remote host closed the connection")
             }
         }
+    }
 
-        if (service.sshClient.isConnected.value) {
-            val snap = terminalBuffer.captureSnapshot()
-            _uiState.update {
-                it.copy(
-                    connectionStatus = ConnectionStatus.CONNECTED,
-                    isTerminalOpen = true,
-                    disconnectBannerMessage = null,
-                    terminalLines = snap.lines,
-                    cursorRow = snap.cursorRow,
-                    cursorCol = snap.cursorCol,
-                    cursorVisible = snap.cursorVisible,
-                    viewportTop = snap.viewportTop,
-                    isInAltScreen = snap.isInAltScreen
-                )
+    fun attachService(service: SshForegroundService) {
+        boundService = service
+        service.onUserDisconnectAllAction = {
+            onAllDisconnectedFromNotification()
+        }
+
+        val sessions = synchronized(tabLock) { tabSessions.values.toList() }
+        for (session in sessions) {
+            val client = service.getClient(session.id) ?: continue
+            attachCollectorsForTab(service, session)
+            if (client.isConnected.value) {
+                synchronized(tabLock) {
+                    session.connectionStatus = ConnectionStatus.CONNECTED
+                    session.disconnectBannerMessage = null
+                }
+            }
+        }
+        publishTabListOnly()
+        _uiState.value.activeTabId?.let { activeId ->
+            if (_uiState.value.isTerminalOpen) {
+                publishTerminalSnapshot(activeId)
             }
         }
     }
@@ -2285,24 +2426,53 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(errorMessage = message) }
     }
 
+    fun setSkipDisconnectConfirm(skip: Boolean) {
+        prefs.edit().putBoolean(KEY_SKIP_DISCONNECT_CONFIRM, skip).apply()
+        _uiState.update { it.copy(skipDisconnectConfirm = skip) }
+    }
+
     fun respondToHostKeyPrompt(accept: Boolean) {
-        hostKeyDecision?.complete(accept)
+        val deferred = synchronized(tabLock) {
+            val targetId = pendingHostKeyTabId
+            pendingHostKeyTabId = null
+            targetId?.let { tabSessions[it]?.hostKeyDecision }
+        }
+        deferred?.complete(accept)
         _uiState.update { it.copy(pendingHostKeyPrompt = null) }
     }
 
     fun cancelConnect() {
-        hostKeyDecision?.complete(false)
-        hostKeyDecision = null
-        connectJob?.cancel()
-        connectJob = null
-        boundService?.sshClient?.cancelPendingConnect()
+        val pendingId = synchronized(tabLock) { pendingConnectionTabId }
+        if (pendingId != null) {
+            closeTab(pendingId)
+            return
+        }
+        val activeSession = getActiveTabSession() ?: return
+        val tabId = activeSession.id
+        val deferred = synchronized(tabLock) {
+            activeSession.connectJob?.cancel()
+            activeSession.connectJob = null
+            if (pendingHostKeyTabId == tabId) {
+                pendingHostKeyTabId = null
+            }
+            activeSession.connectionStatus = ConnectionStatus.DISCONNECTED
+            activeSession.statusMessage = null
+            activeSession.disconnectBannerMessage = "Reconnect cancelled"
+            val d = activeSession.hostKeyDecision
+            activeSession.hostKeyDecision = null
+            d
+        }
+        deferred?.complete(false)
+        boundService?.getClient(tabId)?.cancelPendingConnect()
+        val tabsUi = synchronized(tabLock) { buildTabUiListLocked() }
         _uiState.update { state ->
             state.copy(
-                connectionStatus = ConnectionStatus.DISCONNECTED,
+                tabs = tabsUi,
+                connectionStatus = if (state.activeTabId == tabId) ConnectionStatus.DISCONNECTED else state.connectionStatus,
                 connectingProfileId = null,
                 pendingHostKeyPrompt = null,
-                statusMessage = null,
-                disconnectBannerMessage = if (state.isTerminalOpen) "Reconnect cancelled" else null
+                statusMessage = if (state.activeTabId == tabId) null else state.statusMessage,
+                disconnectBannerMessage = if (state.isTerminalOpen && state.activeTabId == tabId) "Reconnect cancelled" else state.disconnectBannerMessage
             )
         }
     }
@@ -2311,33 +2481,133 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
         connect(isReconnect = true)
     }
 
-    fun closeTerminal() {
-        cancelConnect()
+    fun showConnectionsList() {
         _uiState.update {
             it.copy(
                 isTerminalOpen = false,
-                disconnectBannerMessage = null,
+                isEditorOpen = false,
                 errorMessage = null,
                 statusMessage = null
             )
         }
     }
 
-    fun connect(isReconnect: Boolean = false) {
-        val service = boundService
-        if (service == null) {
-            _uiState.update {
-                it.copy(
-                    connectingProfileId = null,
-                    errorMessage = "SSH background service is still initializing. Try again.",
-                    disconnectBannerMessage = if (it.isTerminalOpen) "SSH background service is still initializing." else null
-                )
+    fun returnToTerminal(tabId: Int? = null) {
+        val targetId = synchronized(tabLock) {
+            when {
+                tabId != null && tabSessions.containsKey(tabId) -> tabId
+                _uiState.value.activeTabId != null && tabSessions.containsKey(_uiState.value.activeTabId) -> _uiState.value.activeTabId
+                else -> tabSessions.keys.lastOrNull()
             }
-            return
+        } ?: return
+        selectTab(targetId)
+    }
+
+    fun selectTab(tabId: Int) {
+        val session = getTabSession(tabId) ?: return
+        val currentState = _uiState.value
+        val targetCols = currentState.ptyCols
+        val targetRows = currentState.ptyRows
+        val targetWidthPx = currentState.ptyWidthPx
+        val targetHeightPx = currentState.ptyHeightPx
+
+        val needResize = synchronized(tabLock) {
+            session.hasUnreadOutput = false
+            val changed = session.lastPtyCols != targetCols ||
+                session.lastPtyRows != targetRows ||
+                session.lastPtyWidthPx != targetWidthPx ||
+                session.lastPtyHeightPx != targetHeightPx
+            if (changed) {
+                session.lastPtyCols = targetCols
+                session.lastPtyRows = targetRows
+                session.lastPtyWidthPx = targetWidthPx
+                session.lastPtyHeightPx = targetHeightPx
+            }
+            changed
         }
 
+        if (needResize) {
+            session.buffer.resize(targetCols, targetRows)
+            if (session.connectionStatus == ConnectionStatus.CONNECTED) {
+                boundService?.getClient(tabId)?.resizePty(targetCols, targetRows, targetWidthPx, targetHeightPx)
+            }
+        }
+
+        val snap = session.buffer.captureSnapshot()
+        session.lastSnapshotPublishNs = System.nanoTime()
+        val (tabsUi, uiSnapshot) = synchronized(tabLock) {
+            buildTabUiListLocked() to session.toUi()
+        }
+        _uiState.update { state ->
+            state.copy(
+                tabs = tabsUi,
+                activeTabId = tabId,
+                isTerminalOpen = true,
+                isEditorOpen = false,
+                connectionStatus = uiSnapshot.connectionStatus,
+                disconnectBannerMessage = uiSnapshot.disconnectBannerMessage,
+                statusMessage = uiSnapshot.statusMessage,
+                ctrlLatched = uiSnapshot.ctrlLatched,
+                altLatched = uiSnapshot.altLatched,
+                errorMessage = null,
+                terminalLines = snap.lines,
+                cursorRow = snap.cursorRow,
+                cursorCol = snap.cursorCol,
+                cursorVisible = snap.cursorVisible,
+                viewportTop = snap.viewportTop,
+                isInAltScreen = snap.isInAltScreen
+            )
+        }
+    }
+
+    fun selectAdjacentTab(delta: Int) {
+        val targetId = synchronized(tabLock) {
+            val ids = tabSessions.keys.toList()
+            if (ids.size <= 1) return
+            val currentIdx = ids.indexOf(_uiState.value.activeTabId).let { if (it >= 0) it else 0 }
+            val nextIdx = ((currentIdx + delta) % ids.size + ids.size) % ids.size
+            ids[nextIdx]
+        }
+        selectTab(targetId)
+    }
+
+    fun connectProfileInNewTab(profileId: Int) {
+        val profiles = _uiState.value.profiles
+        val index = profiles.indexOfFirst { it.id == profileId }
+        if (index < 0) return
+        val profile = profiles[index]
+        _uiState.update { it.copy(selectedProfileIndex = index) }
+        connectProfileInternal(profile = profile, openTerminalImmediately = true)
+    }
+
+    fun duplicateActiveTab() {
+        val activeProfile = getActiveTabSession()?.profile ?: return
+        connectProfileInternal(profile = activeProfile, openTerminalImmediately = true)
+    }
+
+    fun closeTerminal() {
+        val activeId = _uiState.value.activeTabId
+        if (activeId != null) {
+            closeTab(activeId)
+        } else {
+            showConnectionsList()
+        }
+    }
+
+    fun connect(isReconnect: Boolean = false) {
         val state = _uiState.value
+        if (isReconnect) {
+            val activeSession = getActiveTabSession()
+            if (activeSession != null) {
+                reconnectTab(activeSession)
+                return
+            }
+        }
         val profile = state.editingProfile ?: state.activeProfile
+        connectProfileInternal(profile = profile, openTerminalImmediately = false)
+    }
+
+    private fun validateAndBuildAuthMethod(profile: HostProfile): AuthMethod? {
         if (profile.host.isBlank()) {
             _uiState.update {
                 it.copy(
@@ -2345,7 +2615,7 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                     errorMessage = "Hostname or Tailscale IP is required."
                 )
             }
-            return
+            return null
         }
         if (profile.username.isBlank()) {
             _uiState.update {
@@ -2354,10 +2624,10 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                     errorMessage = "Username is required."
                 )
             }
-            return
+            return null
         }
 
-        val authMethod = when (profile.authType) {
+        return when (profile.authType) {
             AuthType.KEY -> {
                 if (profile.privateKey.isBlank()) {
                     _uiState.update {
@@ -2366,7 +2636,7 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                             errorMessage = "Please provide an OpenSSH private key (ed25519 or rsa)."
                         )
                     }
-                    return
+                    return null
                 }
                 AuthMethod.PublicKey(
                     privateKeyPem = profile.privateKey,
@@ -2381,11 +2651,27 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                             errorMessage = "Please enter a password."
                         )
                     }
-                    return
+                    return null
                 }
                 AuthMethod.Password(profile.password)
             }
         }
+    }
+
+    private fun connectProfileInternal(profile: HostProfile, openTerminalImmediately: Boolean) {
+        val service = boundService
+        if (service == null) {
+            _uiState.update {
+                it.copy(
+                    connectingProfileId = null,
+                    errorMessage = "SSH background service is still initializing. Try again.",
+                    disconnectBannerMessage = if (it.isTerminalOpen) "SSH background service is still initializing." else null
+                )
+            }
+            return
+        }
+
+        val authMethod = validateAndBuildAuthMethod(profile) ?: return
 
         // Persist profile on connect
         val saveResult = runCatching { saveProfileToPrefs(profile) }
@@ -2398,6 +2684,8 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
             }
             return
         }
+
+        val state = _uiState.value
         val updatedProfiles = state.profiles.toMutableList()
         val existingIndex = updatedProfiles.indexOfFirst { it.id == profile.id }
         if (existingIndex >= 0) {
@@ -2406,25 +2694,62 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
             updatedProfiles.add(profile)
         }
 
-        hostKeyDecision?.complete(false)
-        hostKeyDecision = null
-        connectJob?.cancel()
-        service.sshClient.cancelPendingConnect()
-        syncFlushJob?.cancel()
-        frameFlushJob?.cancel()
+        val cols = state.ptyCols.coerceIn(20, 500)
+        val rows = state.ptyRows.coerceIn(5, 200)
+        val widthPx = state.ptyWidthPx
+        val heightPx = state.ptyHeightPx
 
-        if (isReconnect) {
-            terminalBuffer.processText("\r\n--- Reconnecting to ${profile.host}... ---\r\n")
-            val snap = terminalBuffer.captureSnapshot()
+        val session: TabSession
+        val tabId: Int
+        val tabsUi: List<TerminalTabUi>
+        synchronized(tabLock) {
+            tabId = nextTabId++
+            val baseLabel = profile.label.ifBlank { profile.host }
+            val title = buildUniqueTabTitle(baseLabel, tabSessions.values.map { it.title })
+            val buffer = AnsiTerminalBuffer(maxLines = 2000, initialCols = cols, initialRows = rows).apply {
+                onResponse = { responseBytes ->
+                    sendRawBytesForTab(tabId, responseBytes)
+                }
+            }
+            session = TabSession(
+                id = tabId,
+                profile = profile,
+                title = title,
+                buffer = buffer,
+                connectionStatus = ConnectionStatus.CONNECTING,
+                statusMessage = "Connecting to ${profile.username}@${profile.host}:${profile.port}...",
+                lastPtyCols = cols,
+                lastPtyRows = rows,
+                lastPtyWidthPx = widthPx,
+                lastPtyHeightPx = heightPx
+            )
+            tabSessions[tabId] = session
+            if (!openTerminalImmediately) {
+                pendingConnectionTabId = tabId
+            }
+            tabsUi = buildTabUiListLocked()
+        }
+
+        if (openTerminalImmediately) {
+            session.buffer.processText("Connecting to ${profile.username}@${profile.host}:${profile.port}...\r\n")
+            val snap = session.buffer.captureSnapshot()
+            session.lastSnapshotPublishNs = System.nanoTime()
             _uiState.update {
                 it.copy(
                     profiles = updatedProfiles,
-                    connectingProfileId = profile.id,
-                    connectionStatus = ConnectionStatus.CONNECTING,
+                    tabs = tabsUi,
+                    activeTabId = tabId,
                     isTerminalOpen = true,
+                    isEditorOpen = false,
+                    isCreatingNewProfile = false,
+                    editingProfile = null,
+                    connectionStatus = ConnectionStatus.CONNECTING,
+                    connectingProfileId = null,
                     disconnectBannerMessage = null,
                     errorMessage = null,
-                    statusMessage = "Reconnecting to ${profile.username}@${profile.host}:${profile.port}...",
+                    statusMessage = session.statusMessage,
+                    ctrlLatched = false,
+                    altLatched = false,
                     terminalLines = snap.lines,
                     cursorRow = snap.cursorRow,
                     cursorCol = snap.cursorCol,
@@ -2437,21 +2762,123 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
             _uiState.update {
                 it.copy(
                     profiles = updatedProfiles,
+                    tabs = tabsUi,
                     connectingProfileId = profile.id,
-                    connectionStatus = ConnectionStatus.CONNECTING,
-                    disconnectBannerMessage = null,
                     errorMessage = null,
-                    statusMessage = "Connecting to ${profile.username}@${profile.host}:${profile.port}...",
-                    terminalLines = terminalBuffer.clear(),
-                    cursorRow = terminalBuffer.currentCursorRow,
-                    cursorCol = terminalBuffer.currentCursorCol,
-                    cursorVisible = terminalBuffer.isCursorVisible,
-                    viewportTop = terminalBuffer.currentViewportTop,
-                    isInAltScreen = terminalBuffer.isInAltScreen
+                    statusMessage = session.statusMessage
                 )
             }
         }
 
+        val client = service.getOrCreateClient(tabId)
+        attachCollectorsForTab(service, session)
+
+        launchConnectJob(
+            service = service,
+            client = client,
+            session = session,
+            profile = profile,
+            authMethod = authMethod,
+            cols = cols,
+            rows = rows,
+            widthPx = widthPx,
+            heightPx = heightPx,
+            removeOnFailure = !openTerminalImmediately
+        )
+    }
+
+    private fun reconnectTab(session: TabSession) {
+        val service = boundService
+        if (service == null) {
+            _uiState.update {
+                it.copy(
+                    disconnectBannerMessage = "SSH background service is still initializing."
+                )
+            }
+            return
+        }
+
+        val profile = session.profile
+        val authMethod = validateAndBuildAuthMethod(profile) ?: return
+        val state = _uiState.value
+        val cols = state.ptyCols.coerceIn(20, 500)
+        val rows = state.ptyRows.coerceIn(5, 200)
+        val widthPx = state.ptyWidthPx
+        val heightPx = state.ptyHeightPx
+        val tabId = session.id
+
+        val deferredToCancel = synchronized(tabLock) {
+            session.connectJob?.cancel()
+            session.syncFlushJob?.cancel()
+            session.frameFlushJob?.cancel()
+            session.connectionStatus = ConnectionStatus.CONNECTING
+            session.disconnectBannerMessage = null
+            session.statusMessage = "Reconnecting to ${profile.username}@${profile.host}:${profile.port}..."
+            session.lastPtyCols = cols
+            session.lastPtyRows = rows
+            session.lastPtyWidthPx = widthPx
+            session.lastPtyHeightPx = heightPx
+            val d = session.hostKeyDecision
+            session.hostKeyDecision = null
+            d
+        }
+        deferredToCancel?.complete(false)
+
+        val client = service.getOrCreateClient(tabId)
+        client.cancelPendingConnect()
+        attachCollectorsForTab(service, session)
+
+        session.buffer.resize(cols, rows)
+        session.buffer.processText("\r\n--- Reconnecting to ${profile.host}... ---\r\n")
+        val snap = session.buffer.captureSnapshot()
+        session.lastSnapshotPublishNs = System.nanoTime()
+        val tabsUi = synchronized(tabLock) { buildTabUiListLocked() }
+
+        _uiState.update {
+            it.copy(
+                tabs = tabsUi,
+                activeTabId = tabId,
+                connectionStatus = ConnectionStatus.CONNECTING,
+                isTerminalOpen = true,
+                disconnectBannerMessage = null,
+                errorMessage = null,
+                statusMessage = session.statusMessage,
+                terminalLines = snap.lines,
+                cursorRow = snap.cursorRow,
+                cursorCol = snap.cursorCol,
+                cursorVisible = snap.cursorVisible,
+                viewportTop = snap.viewportTop,
+                isInAltScreen = snap.isInAltScreen
+            )
+        }
+
+        launchConnectJob(
+            service = service,
+            client = client,
+            session = session,
+            profile = profile,
+            authMethod = authMethod,
+            cols = cols,
+            rows = rows,
+            widthPx = widthPx,
+            heightPx = heightPx,
+            removeOnFailure = false
+        )
+    }
+
+    private fun launchConnectJob(
+        service: SshForegroundService,
+        client: SshClient,
+        session: TabSession,
+        profile: HostProfile,
+        authMethod: AuthMethod,
+        cols: Int,
+        rows: Int,
+        widthPx: Int,
+        heightPx: Int,
+        removeOnFailure: Boolean
+    ) {
+        val tabId = session.id
         val appContext = getApplication<Application>()
         val knownHostsFile = File(appContext.filesDir, "known_hosts")
         val config = SshConnectionConfig(
@@ -2459,105 +2886,374 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
             port = profile.port,
             username = profile.username,
             authMethod = authMethod,
-            initialCols = state.ptyCols,
-            initialRows = state.ptyRows,
-            initialWidthPx = state.ptyWidthPx,
-            initialHeightPx = state.ptyHeightPx,
+            initialCols = cols,
+            initialRows = rows,
+            initialWidthPx = widthPx,
+            initialHeightPx = heightPx,
             ptyType = profile.terminalType,
             knownHostsFile = knownHostsFile,
             hostKeyVerifier = { prompt ->
-                val deferred = CompletableDeferred<Boolean>()
-                hostKeyDecision = deferred
-                _uiState.update { it.copy(pendingHostKeyPrompt = prompt) }
-                try {
-                    runBlocking { deferred.await() }
-                } catch (_: CancellationException) {
-                    false
-                } finally {
-                    if (hostKeyDecision === deferred) {
-                        hostKeyDecision = null
+                runBlocking {
+                    try {
+                        hostKeyPromptMutex.withLock {
+                            val deferred = CompletableDeferred<Boolean>()
+                            synchronized(tabLock) {
+                                if (tabSessions[tabId] !== session) return@withLock false
+                                session.hostKeyDecision = deferred
+                                pendingHostKeyTabId = tabId
+                            }
+                            _uiState.update { it.copy(pendingHostKeyPrompt = prompt) }
+                            try {
+                                deferred.await()
+                            } catch (_: CancellationException) {
+                                false
+                            } finally {
+                                synchronized(tabLock) {
+                                    if (session.hostKeyDecision === deferred) {
+                                        session.hostKeyDecision = null
+                                    }
+                                    if (pendingHostKeyTabId == tabId) {
+                                        pendingHostKeyTabId = null
+                                    }
+                                }
+                                _uiState.update { it.copy(pendingHostKeyPrompt = null) }
+                            }
+                        }
+                    } catch (_: CancellationException) {
+                        false
                     }
-                    _uiState.update { it.copy(pendingHostKeyPrompt = null) }
                 }
             }
         )
 
-        connectJob = viewModelScope.launch {
+        val job = viewModelScope.launch {
             try {
-                val result = service.sshClient.connect(config)
+                val result = client.connect(config)
+                val stillExists = synchronized(tabLock) { tabSessions[tabId] === session }
+                if (!stillExists) {
+                    service.removeClient(tabId)
+                    return@launch
+                }
+
                 result.onSuccess {
+                    val sessionLabel = "${session.title} (${profile.host})"
+                    service.setSessionLabel(tabId, sessionLabel)
                     val startIntent = Intent(appContext, SshForegroundService::class.java).apply {
                         action = SshForegroundService.ACTION_START_SESSION
-                        putExtra(SshForegroundService.EXTRA_HOSTNAME, "${profile.label} (${profile.host})")
+                        putExtra(SshForegroundService.EXTRA_TAB_ID, tabId)
+                        putExtra(SshForegroundService.EXTRA_HOSTNAME, sessionLabel)
                     }
                     ContextCompat.startForegroundService(appContext, startIntent)
-                    _uiState.update {
-                        it.copy(
-                            connectionStatus = ConnectionStatus.CONNECTED,
-                            isTerminalOpen = true,
-                            isEditorOpen = false,
-                            isCreatingNewProfile = false,
-                            editingProfile = null,
-                            connectingProfileId = null,
-                            disconnectBannerMessage = null,
-                            statusMessage = null,
-                            errorMessage = null,
-                            pendingHostKeyPrompt = null
-                        )
+
+                    val wasPending = synchronized(tabLock) {
+                        session.connectionStatus = ConnectionStatus.CONNECTED
+                        session.disconnectBannerMessage = null
+                        session.statusMessage = null
+                        session.hasUnreadOutput = false
+                        val pendingMatch = (pendingConnectionTabId == tabId)
+                        if (pendingMatch) {
+                            pendingConnectionTabId = null
+                        }
+                        pendingMatch
+                    }
+
+                    if (wasPending) {
+                        selectTab(tabId)
+                        _uiState.update {
+                            it.copy(
+                                isEditorOpen = false,
+                                isCreatingNewProfile = false,
+                                editingProfile = null,
+                                connectingProfileId = null,
+                                pendingHostKeyPrompt = null
+                            )
+                        }
+                    } else {
+                        publishTabListOnly()
                     }
                 }.onFailure { err ->
                     val message = err.localizedMessage ?: err.javaClass.simpleName
-                    _uiState.update { current ->
-                        val inTerminal = isReconnect || current.isTerminalOpen
-                        current.copy(
-                            connectionStatus = ConnectionStatus.DISCONNECTED,
-                            connectingProfileId = null,
-                            statusMessage = null,
-                            pendingHostKeyPrompt = null,
-                            disconnectBannerMessage = if (inTerminal) "Reconnect failed: $message" else null,
-                            errorMessage = if (inTerminal) null else "Connection failed: $message"
-                        )
+                    if (removeOnFailure) {
+                        val deferred = synchronized(tabLock) {
+                            if (pendingConnectionTabId == tabId) {
+                                pendingConnectionTabId = null
+                            }
+                            if (pendingHostKeyTabId == tabId) {
+                                pendingHostKeyTabId = null
+                            }
+                            session.streamCollectJob?.cancel()
+                            session.disconnectCollectJob?.cancel()
+                            session.syncFlushJob?.cancel()
+                            session.frameFlushJob?.cancel()
+                            tabSessions.remove(tabId)
+                            val d = session.hostKeyDecision
+                            session.hostKeyDecision = null
+                            d
+                        }
+                        deferred?.complete(false)
+                        service.removeClient(tabId)
+                        val tabsUi = synchronized(tabLock) { buildTabUiListLocked() }
+                        _uiState.update { current ->
+                            current.copy(
+                                tabs = tabsUi,
+                                connectingProfileId = null,
+                                statusMessage = null,
+                                pendingHostKeyPrompt = null,
+                                errorMessage = "Connection failed: $message"
+                            )
+                        }
+                    } else {
+                        val tabsUi = synchronized(tabLock) {
+                            if (pendingHostKeyTabId == tabId) {
+                                pendingHostKeyTabId = null
+                            }
+                            session.connectionStatus = ConnectionStatus.DISCONNECTED
+                            session.statusMessage = null
+                            session.disconnectBannerMessage = "Connection failed: $message"
+                            buildTabUiListLocked()
+                        }
+                        _uiState.update { current ->
+                            val isActive = current.activeTabId == tabId && current.isTerminalOpen
+                            current.copy(
+                                tabs = tabsUi,
+                                connectionStatus = if (isActive) ConnectionStatus.DISCONNECTED else current.connectionStatus,
+                                connectingProfileId = null,
+                                statusMessage = if (isActive) null else current.statusMessage,
+                                pendingHostKeyPrompt = null,
+                                disconnectBannerMessage = if (isActive) "Connection failed: $message" else current.disconnectBannerMessage
+                            )
+                        }
                     }
                 }
             } catch (_: CancellationException) {
-                // Handled by cancelConnect()
+                // Handled by cancelConnect() / closeTab()
+            }
+        }
+
+        synchronized(tabLock) {
+            if (tabSessions[tabId] === session) {
+                session.connectJob = job
+            } else {
+                job.cancel()
+            }
+        }
+    }
+
+    fun disconnectTab(tabId: Int) {
+        closeTab(tabId)
+    }
+
+    fun closeTab(tabId: Int) {
+        val currentActiveId = _uiState.value.activeTabId
+        val nextActiveId: Int?
+        val tabsUi: List<TerminalTabUi>
+        val removedSession: TabSession?
+        val deferredToCancel: CompletableDeferred<Boolean>?
+
+        synchronized(tabLock) {
+            val allIds = tabSessions.keys.toList()
+            removedSession = tabSessions.remove(tabId) ?: return
+            if (pendingConnectionTabId == tabId) {
+                pendingConnectionTabId = null
+            }
+            if (pendingHostKeyTabId == tabId) {
+                pendingHostKeyTabId = null
+            }
+            // Cancel collectors and jobs BEFORE closing/removing the client so no spurious disconnect banner is emitted
+            removedSession.connectJob?.cancel()
+            removedSession.streamCollectJob?.cancel()
+            removedSession.disconnectCollectJob?.cancel()
+            removedSession.syncFlushJob?.cancel()
+            removedSession.frameFlushJob?.cancel()
+            deferredToCancel = removedSession.hostKeyDecision
+            removedSession.hostKeyDecision = null
+
+            nextActiveId = nextActiveTabIdAfterClose(allIds, tabId, currentActiveId)
+            tabsUi = buildTabUiListLocked()
+        }
+
+        deferredToCancel?.complete(false)
+        boundService?.removeClient(tabId)
+
+        if (nextActiveId == null) {
+            _uiState.update { state ->
+                state.copy(
+                    tabs = emptyList(),
+                    activeTabId = null,
+                    isTerminalOpen = false,
+                    connectionStatus = ConnectionStatus.DISCONNECTED,
+                    connectingProfileId = if (removedSession?.profile?.id == state.connectingProfileId) null else state.connectingProfileId,
+                    ctrlLatched = false,
+                    altLatched = false,
+                    disconnectBannerMessage = null,
+                    statusMessage = null,
+                    errorMessage = null,
+                    pendingHostKeyPrompt = null
+                )
+            }
+        } else if (_uiState.value.isTerminalOpen) {
+            selectTab(nextActiveId)
+        } else {
+            _uiState.update { state ->
+                state.copy(
+                    tabs = tabsUi,
+                    activeTabId = nextActiveId,
+                    connectingProfileId = null,
+                    pendingHostKeyPrompt = null
+                )
             }
         }
     }
 
     fun disconnect() {
-        connectJob?.cancel()
-        connectJob = null
-        boundService?.sshClient?.disconnect()
-        boundService?.stopSessionForeground()
-        onDisconnected(reason = null, closeTerminalView = true)
+        val activeId = _uiState.value.activeTabId ?: return
+        disconnectTab(activeId)
     }
 
-    private fun onDisconnected(reason: String?, closeTerminalView: Boolean = false) {
-        syncFlushJob?.cancel()
-        frameFlushJob?.cancel()
+    fun disconnectAllTabs() {
+        val removedSessions: List<TabSession>
+        synchronized(tabLock) {
+            removedSessions = tabSessions.values.toList()
+            tabSessions.clear()
+            pendingConnectionTabId = null
+            pendingHostKeyTabId = null
+            for (session in removedSessions) {
+                session.connectJob?.cancel()
+                session.streamCollectJob?.cancel()
+                session.disconnectCollectJob?.cancel()
+                session.syncFlushJob?.cancel()
+                session.frameFlushJob?.cancel()
+            }
+        }
+        for (session in removedSessions) {
+            val d = synchronized(tabLock) {
+                val tmp = session.hostKeyDecision
+                session.hostKeyDecision = null
+                tmp
+            }
+            d?.complete(false)
+            boundService?.removeClient(session.id)
+        }
+        boundService?.disconnectAll()
         _uiState.update { state ->
-            val keepTerminalVisible = !closeTerminalView && state.isTerminalOpen
             state.copy(
+                tabs = emptyList(),
+                activeTabId = null,
+                isTerminalOpen = false,
                 connectionStatus = ConnectionStatus.DISCONNECTED,
-                isTerminalOpen = keepTerminalVisible,
                 connectingProfileId = null,
                 ctrlLatched = false,
                 altLatched = false,
+                disconnectBannerMessage = null,
                 statusMessage = null,
-                pendingHostKeyPrompt = null,
-                disconnectBannerMessage = if (keepTerminalVisible) (reason ?: "Remote host closed the connection") else null,
-                errorMessage = if (keepTerminalVisible) null else reason
+                errorMessage = null,
+                pendingHostKeyPrompt = null
             )
+        }
+    }
+
+    private fun onTabDisconnected(tabId: Int, reason: String?) {
+        val tabsUi: List<TerminalTabUi>
+        val activeMatches: Boolean
+        synchronized(tabLock) {
+            val session = tabSessions[tabId] ?: return
+            session.syncFlushJob?.cancel()
+            session.frameFlushJob?.cancel()
+            session.connectionStatus = ConnectionStatus.DISCONNECTED
+            session.ctrlLatched = false
+            session.altLatched = false
+            session.statusMessage = null
+            session.disconnectBannerMessage = reason ?: "Remote host closed the connection"
+            tabsUi = buildTabUiListLocked()
+            activeMatches = (_uiState.value.activeTabId == tabId)
+        }
+        _uiState.update { state ->
+            if (activeMatches && state.isTerminalOpen) {
+                state.copy(
+                    tabs = tabsUi,
+                    connectionStatus = ConnectionStatus.DISCONNECTED,
+                    ctrlLatched = false,
+                    altLatched = false,
+                    statusMessage = null,
+                    pendingHostKeyPrompt = null,
+                    disconnectBannerMessage = reason ?: "Remote host closed the connection"
+                )
+            } else {
+                state.copy(tabs = tabsUi)
+            }
+        }
+    }
+
+    private fun onAllDisconnectedFromNotification() {
+        val tabsUi: List<TerminalTabUi>
+        synchronized(tabLock) {
+            for (session in tabSessions.values) {
+                if (session.connectionStatus != ConnectionStatus.DISCONNECTED) {
+                    session.syncFlushJob?.cancel()
+                    session.frameFlushJob?.cancel()
+                    session.connectionStatus = ConnectionStatus.DISCONNECTED
+                    session.ctrlLatched = false
+                    session.altLatched = false
+                    session.statusMessage = null
+                    session.disconnectBannerMessage = "Disconnected from notification"
+                }
+            }
+            tabsUi = buildTabUiListLocked()
+        }
+        _uiState.update { state ->
+            val activeUi = state.activeTabId?.let { id -> tabsUi.firstOrNull { it.id == id } }
+            if (activeUi != null && state.isTerminalOpen) {
+                state.copy(
+                    tabs = tabsUi,
+                    connectionStatus = activeUi.connectionStatus,
+                    ctrlLatched = activeUi.ctrlLatched,
+                    altLatched = activeUi.altLatched,
+                    statusMessage = activeUi.statusMessage,
+                    disconnectBannerMessage = activeUi.disconnectBannerMessage,
+                    pendingHostKeyPrompt = null
+                )
+            } else {
+                state.copy(
+                    tabs = tabsUi,
+                    pendingHostKeyPrompt = null
+                )
+            }
         }
     }
 
     fun onTerminalGeometryChanged(cols: Int, rows: Int, widthPx: Int, heightPx: Int) {
         val safeCols = cols.coerceIn(20, 500)
         val safeRows = rows.coerceIn(5, 200)
-        terminalBuffer.resize(safeCols, safeRows)
-        val snap = terminalBuffer.captureSnapshot()
         val current = _uiState.value
+        val activeSession = getActiveTabSession()
+
+        if (activeSession == null) {
+            if (current.ptyCols != safeCols ||
+                current.ptyRows != safeRows ||
+                current.ptyWidthPx != widthPx ||
+                current.ptyHeightPx != heightPx
+            ) {
+                _uiState.update {
+                    it.copy(
+                        ptyCols = safeCols,
+                        ptyRows = safeRows,
+                        ptyWidthPx = widthPx,
+                        ptyHeightPx = heightPx
+                    )
+                }
+            }
+            return
+        }
+
+        val tabId = activeSession.id
+        synchronized(tabLock) {
+            activeSession.lastPtyCols = safeCols
+            activeSession.lastPtyRows = safeRows
+            activeSession.lastPtyWidthPx = widthPx
+            activeSession.lastPtyHeightPx = heightPx
+        }
+        activeSession.buffer.resize(safeCols, safeRows)
+        val snap = activeSession.buffer.captureSnapshot()
         val geometryChanged = current.ptyCols != safeCols ||
             current.ptyRows != safeRows ||
             current.ptyWidthPx != widthPx ||
@@ -2585,7 +3281,7 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
             )
         }
         if (geometryChanged) {
-            boundService?.sshClient?.resizePty(safeCols, safeRows, widthPx, heightPx)
+            boundService?.getClient(tabId)?.resizePty(safeCols, safeRows, widthPx, heightPx)
         }
     }
 
@@ -2602,11 +3298,23 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun toggleCtrlLatch() {
-        _uiState.update { it.copy(ctrlLatched = !it.ctrlLatched) }
+        val session = getActiveTabSession() ?: return
+        val next = synchronized(tabLock) {
+            session.ctrlLatched = !session.ctrlLatched
+            session.ctrlLatched
+        }
+        val tabsUi = synchronized(tabLock) { buildTabUiListLocked() }
+        _uiState.update { it.copy(tabs = tabsUi, ctrlLatched = next) }
     }
 
     fun toggleAltLatch() {
-        _uiState.update { it.copy(altLatched = !it.altLatched) }
+        val session = getActiveTabSession() ?: return
+        val next = synchronized(tabLock) {
+            session.altLatched = !session.altLatched
+            session.altLatched
+        }
+        val tabsUi = synchronized(tabLock) { buildTabUiListLocked() }
+        _uiState.update { it.copy(tabs = tabsUi, altLatched = next) }
     }
 
     /**
@@ -2614,11 +3322,19 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
      * Applies latched CTRL and/or ALT modifiers and automatically unlatches them.
      */
     fun onCharacterTyped(char: Char) {
-        val state = _uiState.value
-        val wasCtrl = state.ctrlLatched
-        val wasAlt = state.altLatched
+        val session = getActiveTabSession() ?: return
+        val (wasCtrl, wasAlt) = synchronized(tabLock) {
+            val c = session.ctrlLatched
+            val a = session.altLatched
+            if (c || a) {
+                session.ctrlLatched = false
+                session.altLatched = false
+            }
+            c to a
+        }
         if (wasCtrl || wasAlt) {
-            _uiState.update { it.copy(ctrlLatched = false, altLatched = false) }
+            val tabsUi = synchronized(tabLock) { buildTabUiListLocked() }
+            _uiState.update { it.copy(tabs = tabsUi, ctrlLatched = false, altLatched = false) }
         }
         val bytes = when {
             wasCtrl && wasAlt -> byteArrayOf(0x1B, AnsiTerminalBuffer.computeCtrlByte(char))
@@ -2626,18 +3342,31 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
             wasAlt -> byteArrayOf(0x1B) + char.toString().toByteArray(Charsets.UTF_8)
             else -> char.toString().toByteArray(Charsets.UTF_8)
         }
-        sendRawBytes(bytes)
+        sendRawBytesForTab(session.id, bytes)
     }
 
     fun sendCtrlSignal(letter: Char) {
-        _uiState.update { it.copy(ctrlLatched = false, altLatched = false) }
+        val session = getActiveTabSession() ?: return
+        synchronized(tabLock) {
+            session.ctrlLatched = false
+            session.altLatched = false
+        }
+        val tabsUi = synchronized(tabLock) { buildTabUiListLocked() }
+        _uiState.update { it.copy(tabs = tabsUi, ctrlLatched = false, altLatched = false) }
         val ctrlByte = AnsiTerminalBuffer.computeCtrlByte(letter)
-        sendRawBytes(byteArrayOf(ctrlByte))
+        sendRawBytesForTab(session.id, byteArrayOf(ctrlByte))
     }
 
     fun sendVt100Sequence(sequence: String) {
-        val wasAlt = _uiState.value.altLatched
-        _uiState.update { it.copy(ctrlLatched = false, altLatched = false) }
+        val session = getActiveTabSession() ?: return
+        val wasAlt = synchronized(tabLock) {
+            val a = session.altLatched
+            session.ctrlLatched = false
+            session.altLatched = false
+            a
+        }
+        val tabsUi = synchronized(tabLock) { buildTabUiListLocked() }
+        _uiState.update { it.copy(tabs = tabsUi, ctrlLatched = false, altLatched = false) }
         val effectiveSeq = if (wasAlt) {
             when (sequence) {
                 "\u001B[A" -> "\u001B[1;3A"
@@ -2646,7 +3375,7 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                 "\u001B[D" -> "\u001B[1;3D"
                 else -> "\u001B$sequence"
             }
-        } else if (terminalBuffer.isApplicationCursorKeys) {
+        } else if (session.buffer.isApplicationCursorKeys) {
             when (sequence) {
                 "\u001B[A" -> "\u001BOA"
                 "\u001B[B" -> "\u001BOB"
@@ -2659,18 +3388,24 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
         } else {
             sequence
         }
-        sendRawBytes(effectiveSeq.toByteArray(Charsets.UTF_8))
+        sendRawBytesForTab(session.id, effectiveSeq.toByteArray(Charsets.UTF_8))
     }
 
     fun sendRawBytes(bytes: ByteArray) {
-        val client = boundService?.sshClient ?: return
+        val activeId = _uiState.value.activeTabId ?: return
+        sendRawBytesForTab(activeId, bytes)
+    }
+
+    private fun sendRawBytesForTab(tabId: Int, bytes: ByteArray) {
+        val client = boundService?.getClient(tabId) ?: return
         viewModelScope.launch {
             client.sendRaw(bytes)
         }
     }
 
     fun sendCommand(command: String) {
-        val client = boundService?.sshClient ?: return
+        val activeId = _uiState.value.activeTabId ?: return
+        val client = boundService?.getClient(activeId) ?: return
         viewModelScope.launch {
             client.sendCommand(command)
         }
@@ -2678,13 +3413,14 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
 
     fun onPasteText(text: String) {
         if (text.isEmpty()) return
+        val session = getActiveTabSession() ?: return
         val normalized = text.replace("\r\n", "\r").replace("\n", "\r")
-        val payload = if (terminalBuffer.isBracketedPaste) {
+        val payload = if (session.buffer.isBracketedPaste) {
             "\u001B[200~${normalized.replace("\u001B[201~", "")}\u001B[201~"
         } else {
             normalized
         }
-        sendRawBytes(payload.toByteArray(Charsets.UTF_8))
+        sendRawBytesForTab(session.id, payload.toByteArray(Charsets.UTF_8))
     }
 
     private fun getNextProfileId(): Int {
@@ -2823,13 +3559,22 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
     }
 
     override fun onCleared() {
-        hostKeyDecision?.complete(false)
-        hostKeyDecision = null
-        connectJob?.cancel()
-        streamCollectJob?.cancel()
-        disconnectCollectJob?.cancel()
-        syncFlushJob?.cancel()
-        frameFlushJob?.cancel()
+        val sessions = synchronized(tabLock) {
+            val all = tabSessions.values.toList()
+            tabSessions.clear()
+            pendingConnectionTabId = null
+            pendingHostKeyTabId = null
+            all
+        }
+        for (session in sessions) {
+            session.hostKeyDecision?.complete(false)
+            session.hostKeyDecision = null
+            session.connectJob?.cancel()
+            session.streamCollectJob?.cancel()
+            session.disconnectCollectJob?.cancel()
+            session.syncFlushJob?.cancel()
+            session.frameFlushJob?.cancel()
+        }
         saveSuccessJob?.cancel()
         super.onCleared()
     }
@@ -2841,6 +3586,7 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
         private const val KEY_NEXT_PROFILE_ID = "next_profile_id"
         private const val KEY_FONT_SIZE_SP = "terminal_font_size_sp"
         private const val KEY_KEEP_SCREEN_ON = "terminal_keep_screen_on"
+        private const val KEY_SKIP_DISCONNECT_CONFIRM = "skip_disconnect_confirm"
         private const val FRAME_INTERVAL_NS = 16_000_000L
         const val MIN_FONT_SIZE_SP = 8f
         const val MAX_FONT_SIZE_SP = 22f

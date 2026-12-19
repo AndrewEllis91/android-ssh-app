@@ -30,30 +30,39 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -107,6 +116,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.IntSize
@@ -137,7 +147,16 @@ fun TerminalScreen(
     onCancelConnect: () -> Unit,
     onCloseTerminal: () -> Unit,
     onMinimizeToBackground: () -> Unit,
-    onDisconnect: () -> Unit
+    onDisconnect: () -> Unit,
+    onSelectTab: (Int) -> Unit = {},
+    onCloseTab: (Int) -> Unit = { onCloseTerminal() },
+    onDisconnectTab: (Int) -> Unit = { onDisconnect() },
+    onDisconnectAllTabs: () -> Unit = { onDisconnect() },
+    onConnectProfileInNewTab: (Int) -> Unit = {},
+    onDuplicateActiveTab: () -> Unit = {},
+    onShowConnections: () -> Unit = onCloseTerminal,
+    onSetSkipDisconnectConfirm: (Boolean) -> Unit = {},
+    onSelectAdjacentTab: (Int) -> Unit = {}
 ) {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
@@ -151,8 +170,11 @@ fun TerminalScreen(
     var selection by remember { mutableStateOf<TerminalSelection?>(null) }
     var showContextMenu by remember { mutableStateOf(false) }
     var contextMenuOffset by remember { mutableStateOf(DpOffset.Zero) }
-    var showDisconnectDialog by remember { mutableStateOf(false) }
+    var tabPendingDisconnect by remember { mutableStateOf<TerminalTabUi?>(null) }
     var showLeaveDialog by remember { mutableStateOf(false) }
+    var showNewTabPicker by remember { mutableStateOf(false) }
+
+    val activeTab = uiState.activeTab
 
     // Sentinel TextFieldValue with a leading zero-width space and cursor fixed at index 1.
     // Uses neverEqualPolicy() so resetting to the sentinel always resets the IME buffer.
@@ -167,6 +189,7 @@ fun TerminalScreen(
     val cursorBlinkState = remember { mutableStateOf(true) }
 
     LaunchedEffect(
+        uiState.activeTabId,
         uiState.cursorRow,
         uiState.cursorCol,
         uiState.terminalLines.size,
@@ -282,6 +305,21 @@ fun TerminalScreen(
         }
     }
 
+    // Reset transient selection/scroll state when switching between terminal tabs
+    LaunchedEffect(uiState.activeTabId) {
+        selection = null
+        showContextMenu = false
+        isUserScrolledUp = false
+        if (uiState.terminalLines.isNotEmpty()) {
+            val target = if (uiState.isInAltScreen) {
+                0
+            } else {
+                uiState.viewportTop.coerceIn(0, uiState.terminalLines.lastIndex)
+            }
+            listState.scrollToItem(target)
+        }
+    }
+
     LaunchedEffect(Unit) {
         runCatching { focusRequester.requestFocus() }
     }
@@ -303,17 +341,21 @@ fun TerminalScreen(
 
     // Back-gesture handling:
     // 1. Dismiss selection/menu first
-    // 2. When connected, confirm leaving vs keeping session running in background
-    // 3. When disconnected, return to connections list
+    // 2. When any tab is connected, confirm leaving vs keeping sessions running in background
+    // 3. When disconnected, close sole tab or return to connections list
     BackHandler(enabled = selection != null || showContextMenu) {
         showContextMenu = false
         selection = null
     }
-    BackHandler(enabled = selection == null && !showContextMenu && uiState.connectionStatus == ConnectionStatus.CONNECTED) {
+    BackHandler(enabled = selection == null && !showContextMenu && uiState.connectedTabCount > 0) {
         showLeaveDialog = true
     }
-    BackHandler(enabled = selection == null && !showContextMenu && uiState.connectionStatus != ConnectionStatus.CONNECTED) {
-        onCloseTerminal()
+    BackHandler(enabled = selection == null && !showContextMenu && uiState.connectedTabCount == 0) {
+        if (uiState.tabs.size <= 1) {
+            activeTab?.let { onCloseTab(it.id) } ?: onCloseTerminal()
+        } else {
+            onShowConnections()
+        }
     }
 
     Column(
@@ -330,6 +372,7 @@ fun TerminalScreen(
                     onSendCtrlSignal = { sig -> snapToBottomOnInput(); onSendCtrlSignal(sig) },
                     onSendRawBytes = { bytes -> snapToBottomOnInput(); onSendRawBytes(bytes) },
                     hasSelection = selection != null,
+                    onSelectAdjacentTab = onSelectAdjacentTab,
                     onCopySelection = {
                         val text = selection?.extractText(uiState.terminalLines)
                         if (!text.isNullOrEmpty()) {
@@ -443,20 +486,35 @@ fun TerminalScreen(
             )
         } else {
             TopAppBar(
+                navigationIcon = {
+                    IconButton(onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        keyboardController?.hide()
+                        onShowConnections()
+                    }) {
+                        Icon(
+                            imageVector = AppIcons.Dns,
+                            contentDescription = "Connections",
+                            tint = Color(0xFFC9D1D9)
+                        )
+                    }
+                },
                 title = {
                     Column {
                         Text(
-                            text = uiState.activeProfile.label.ifBlank { uiState.activeProfile.host },
+                            text = activeTab?.title ?: uiState.activeProfile.label.ifBlank { uiState.activeProfile.host },
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                             color = Color(0xFFE6EDF3),
-                            maxLines = 1
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Text(
                             text = "${uiState.activeProfile.username}@${uiState.activeProfile.host} • ${uiState.ptyCols}×${uiState.ptyRows} • ${formatFontSize(uiState.fontSizeSp)}sp",
                             style = MaterialTheme.typography.labelSmall,
                             color = Color(0xFF8B949E),
-                            maxLines = 1
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 },
@@ -483,8 +541,15 @@ fun TerminalScreen(
                     TextButton(
                         onClick = {
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            if (uiState.connectionStatus == ConnectionStatus.CONNECTED) {
-                                showDisconnectDialog = true
+                            val targetTab = activeTab
+                            if (uiState.connectionStatus == ConnectionStatus.CONNECTED && targetTab != null) {
+                                if (uiState.skipDisconnectConfirm) {
+                                    onDisconnectTab(targetTab.id)
+                                } else {
+                                    tabPendingDisconnect = targetTab
+                                }
+                            } else if (targetTab != null) {
+                                onCloseTab(targetTab.id)
                             } else {
                                 onCloseTerminal()
                             }
@@ -501,6 +566,37 @@ fun TerminalScreen(
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = Color(0xFF161B22)
                 )
+            )
+        }
+
+        // Persistent Tab Bar for easy switching and launching new SSH sessions
+        if (uiState.tabs.isNotEmpty()) {
+            TerminalTabBar(
+                tabs = uiState.tabs,
+                activeTabId = uiState.activeTabId,
+                onSelectTab = { tabId ->
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onSelectTab(tabId)
+                },
+                onCloseTabRequest = { tab ->
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    if (tab.connectionStatus == ConnectionStatus.CONNECTED && !uiState.skipDisconnectConfirm) {
+                        tabPendingDisconnect = tab
+                    } else if (tab.connectionStatus == ConnectionStatus.CONNECTED) {
+                        onDisconnectTab(tab.id)
+                    } else {
+                        onCloseTab(tab.id)
+                    }
+                },
+                onAddTabClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    keyboardController?.hide()
+                    if (uiState.profiles.isEmpty() && activeTab == null) {
+                        onShowConnections()
+                    } else {
+                        showNewTabPicker = true
+                    }
+                }
             )
         }
 
@@ -550,7 +646,9 @@ fun TerminalScreen(
                     TextButton(onClick = onReconnect) {
                         Text("Reconnect", color = Color(0xFF58A6FF), fontWeight = FontWeight.Bold)
                     }
-                    TextButton(onClick = onCloseTerminal) {
+                    TextButton(onClick = {
+                        activeTab?.let { onCloseTab(it.id) } ?: onCloseTerminal()
+                    }) {
                         Text("Close", color = Color(0xFFC9D1D9))
                     }
                 }
@@ -886,18 +984,43 @@ fun TerminalScreen(
         )
     }
 
-    if (showDisconnectDialog) {
+    val disconnectTarget = tabPendingDisconnect
+    if (disconnectTarget != null) {
+        var dontShowAgain by remember(disconnectTarget.id) { mutableStateOf(false) }
         AlertDialog(
-            onDismissRequest = { showDisconnectDialog = false },
+            onDismissRequest = { tabPendingDisconnect = null },
             title = { Text("Disconnect Session?") },
             text = {
-                Text("Close the active SSH session to ${uiState.activeProfile.label.ifBlank { uiState.activeProfile.host }}?")
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Close the active SSH session to ${disconnectTarget.title}?")
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { dontShowAgain = !dontShowAgain }
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = dontShowAgain,
+                            onCheckedChange = { dontShowAgain = it }
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = "Don't show this again",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                }
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        showDisconnectDialog = false
-                        onDisconnect()
+                        if (dontShowAgain) {
+                            onSetSkipDisconnectConfirm(true)
+                        }
+                        val id = disconnectTarget.id
+                        tabPendingDisconnect = null
+                        onDisconnectTab(id)
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.error,
@@ -908,7 +1031,7 @@ fun TerminalScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showDisconnectDialog = false }) {
+                TextButton(onClick = { tabPendingDisconnect = null }) {
                     Text("Cancel")
                 }
             }
@@ -916,11 +1039,20 @@ fun TerminalScreen(
     }
 
     if (showLeaveDialog) {
+        val multipleConnected = uiState.connectedTabCount > 1
         AlertDialog(
             onDismissRequest = { showLeaveDialog = false },
-            title = { Text("Active SSH Session") },
+            title = {
+                Text(if (multipleConnected) "${uiState.connectedTabCount} Active SSH Sessions" else "Active SSH Session")
+            },
             text = {
-                Text("Keep the SSH session running in the background or disconnect now?")
+                Text(
+                    if (multipleConnected) {
+                        "Keep your SSH sessions running in the background, return to Connections, or disconnect all now?"
+                    } else {
+                        "Keep the SSH session running in the background, return to Connections, or disconnect now?"
+                    }
+                )
             },
             confirmButton = {
                 Button(
@@ -933,21 +1065,336 @@ fun TerminalScreen(
                 }
             },
             dismissButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                     TextButton(onClick = { showLeaveDialog = false }) {
                         Text("Cancel")
+                    }
+                    TextButton(onClick = {
+                        showLeaveDialog = false
+                        onShowConnections()
+                    }) {
+                        Text("Connections")
                     }
                     TextButton(
                         onClick = {
                             showLeaveDialog = false
-                            onDisconnect()
+                            onDisconnectAllTabs()
                         }
                     ) {
-                        Text("Disconnect", color = MaterialTheme.colorScheme.error)
+                        Text(
+                            text = if (multipleConnected) "Disconnect All" else "Disconnect",
+                            color = MaterialTheme.colorScheme.error
+                        )
                     }
                 }
             }
         )
+    }
+
+    if (showNewTabPicker) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val openCountsByProfileId = remember(uiState.tabs) {
+            uiState.tabs.groupingBy { it.profile.id }.eachCount()
+        }
+        ModalBottomSheet(
+            onDismissRequest = { showNewTabPicker = false },
+            sheetState = sheetState,
+            containerColor = Color(0xFF161B22),
+            contentColor = Color(0xFFE6EDF3)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Open New Terminal Tab",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color(0xFFE6EDF3)
+                )
+
+                if (activeTab != null) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color(0xFF21262D),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                showNewTabPicker = false
+                                onDuplicateActiveTab()
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(
+                                imageVector = AppIcons.ContentCopy,
+                                contentDescription = null,
+                                tint = Color(0xFF58A6FF),
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Duplicate Current Session",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color(0xFFE6EDF3)
+                                )
+                                Text(
+                                    text = "${activeTab.profile.username}@${activeTab.profile.host}:${activeTab.profile.port}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = Color(0xFF8B949E),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (uiState.profiles.isNotEmpty()) {
+                    HorizontalDivider(color = Color(0xFF30363D))
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 280.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        items(uiState.profiles, key = { it.id }) { profile ->
+                            val openCount = openCountsByProfileId[profile.id] ?: 0
+                            val canConnect = profile.host.isNotBlank() && profile.username.isNotBlank()
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = Color(0xFF0D1117),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = canConnect) {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        showNewTabPicker = false
+                                        onConnectProfileInNewTab(profile.id)
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = AppIcons.Terminal,
+                                        contentDescription = null,
+                                        tint = if (canConnect) Color(0xFF3FB950) else Color(0xFF484F58),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = profile.label.ifBlank { profile.host.ifBlank { "Host ${profile.id + 1}" } },
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.Medium,
+                                            color = if (canConnect) Color(0xFFE6EDF3) else Color(0xFF6E7681),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "${profile.username}@${profile.host.ifBlank { "no host" }}:${profile.port}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = Color(0xFF8B949E),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    if (openCount > 0) {
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = Color(0xFF1A3A27)
+                                        ) {
+                                            Text(
+                                                text = "$openCount open",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = Color(0xFF3FB950),
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = Color(0xFF30363D))
+                OutlinedButton(
+                    onClick = {
+                        showNewTabPicker = false
+                        onShowConnections()
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(
+                        imageVector = AppIcons.Dns,
+                        contentDescription = null,
+                        tint = Color(0xFFC9D1D9),
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text("Manage / Add Connections", color = Color(0xFFE6EDF3))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TerminalTabBar(
+    tabs: List<TerminalTabUi>,
+    activeTabId: Int?,
+    onSelectTab: (Int) -> Unit,
+    onCloseTabRequest: (TerminalTabUi) -> Unit,
+    onAddTabClick: () -> Unit
+) {
+    val tabListState = rememberLazyListState()
+    val activeIndex = tabs.indexOfFirst { it.id == activeTabId }
+
+    LaunchedEffect(activeIndex, tabs.size) {
+        if (activeIndex >= 0) {
+            tabListState.animateScrollToItem(activeIndex)
+        }
+    }
+
+    Surface(
+        color = Color(0xFF161B22),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 6.dp, end = 6.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                LazyRow(
+                    state = tabListState,
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    items(tabs, key = { it.id }) { tab ->
+                        TerminalTabChip(
+                            tab = tab,
+                            isActive = tab.id == activeTabId,
+                            onSelect = { onSelectTab(tab.id) },
+                            onClose = { onCloseTabRequest(tab) }
+                        )
+                    }
+                }
+
+                // Pinned '+' button to open a new terminal tab
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(32.dp)
+                        .background(Color(0xFF21262D), RoundedCornerShape(8.dp))
+                        .border(1.dp, Color(0xFF30363D), RoundedCornerShape(8.dp))
+                        .clickable(onClick = onAddTabClick)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Add,
+                        contentDescription = "New tab",
+                        tint = Color(0xFFC9D1D9),
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+            HorizontalDivider(color = Color(0xFF30363D), thickness = 1.dp)
+        }
+    }
+}
+
+@Composable
+private fun TerminalTabChip(
+    tab: TerminalTabUi,
+    isActive: Boolean,
+    onSelect: () -> Unit,
+    onClose: () -> Unit
+) {
+    val bgColor = if (isActive) Color(0xFF0D1117) else Color(0xFF21262D)
+    val borderColor = if (isActive) Color(0xFF58A6FF) else Color(0xFF30363D)
+    val textColor = if (isActive) Color(0xFFE6EDF3) else Color(0xFF8B949E)
+
+    Row(
+        modifier = Modifier
+            .height(32.dp)
+            .background(bgColor, RoundedCornerShape(8.dp))
+            .border(1.dp, borderColor, RoundedCornerShape(8.dp))
+            .clickable(onClick = onSelect)
+            .padding(start = 8.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        when (tab.connectionStatus) {
+            ConnectionStatus.CONNECTED -> {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .background(Color(0xFF3FB950), CircleShape)
+                )
+            }
+            ConnectionStatus.CONNECTING -> {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(9.dp),
+                    strokeWidth = 1.5.dp,
+                    color = Color(0xFF58A6FF)
+                )
+            }
+            ConnectionStatus.DISCONNECTED -> {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .background(Color(0xFFF85149), CircleShape)
+                )
+            }
+        }
+
+        Text(
+            text = tab.title,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
+            color = textColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = 136.dp)
+        )
+
+        if (!isActive && tab.hasUnreadOutput) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .background(Color(0xFF58A6FF), CircleShape)
+            )
+        }
+
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(22.dp)
+                .clickable(onClick = onClose)
+        ) {
+            Icon(
+                imageVector = Icons.Default.Close,
+                contentDescription = "Close ${tab.title}",
+                tint = if (isActive) Color(0xFF8B949E) else Color(0xFF6E7681),
+                modifier = Modifier.size(13.dp)
+            )
+        }
     }
 }
 
@@ -1157,10 +1604,25 @@ private fun handleHardwareKeyEvent(
     onSendCtrlSignal: (Char) -> Unit,
     onSendRawBytes: (ByteArray) -> Unit,
     hasSelection: Boolean = false,
+    onSelectAdjacentTab: ((Int) -> Unit)? = null,
     onCopySelection: (() -> Unit)? = null,
     onPaste: (() -> Unit)? = null
 ): Boolean {
     if (event.type != KeyEventType.KeyDown) return false
+
+    // Hardware shortcuts for tab switching
+    if (event.isCtrlPressed && event.key == Key.Tab) {
+        onSelectAdjacentTab?.invoke(if (event.isShiftPressed) -1 else 1)
+        return true
+    }
+    if (event.isCtrlPressed && event.key == Key.PageDown) {
+        onSelectAdjacentTab?.invoke(1)
+        return true
+    }
+    if (event.isCtrlPressed && event.key == Key.PageUp) {
+        onSelectAdjacentTab?.invoke(-1)
+        return true
+    }
 
     // Hardware shortcuts for Copy & Paste
     if (event.isCtrlPressed && event.isShiftPressed && event.key == Key.C) {
