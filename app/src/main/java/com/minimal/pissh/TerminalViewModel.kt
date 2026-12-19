@@ -135,7 +135,8 @@ data class TerminalUiState(
     val ptyHeightPx: Int = 0,
     val viewportTop: Int = 0,
     val isInAltScreen: Boolean = false,
-    val pendingHostKeyPrompt: HostKeyPrompt? = null
+    val pendingHostKeyPrompt: HostKeyPrompt? = null,
+    val appUpdate: AppUpdateUiState = AppUpdateUiState()
 ) {
     val activeTab: TerminalTabUi?
         get() = activeTabId?.let { id -> tabs.firstOrNull { it.id == id } }
@@ -2061,6 +2062,12 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
             .coerceIn(MIN_FONT_SIZE_SP, MAX_FONT_SIZE_SP)
         val savedKeepScreenOn = prefs.getBoolean(KEY_KEEP_SCREEN_ON, false)
         val savedSkipDisconnectConfirm = prefs.getBoolean(KEY_SKIP_DISCONNECT_CONFIRM, false)
+        val currentVersion = AppUpdater.getInstalledVersionName(application)
+        val savedUpdateRepo = prefs.getString(KEY_GITHUB_UPDATE_REPO, DEFAULT_GITHUB_REPO)
+            ?.trim()
+            ?.takeIf { isValidGithubRepo(it) }
+            ?: DEFAULT_GITHUB_REPO
+        val savedAutoCheckUpdates = prefs.getBoolean(KEY_AUTO_CHECK_UPDATES, true)
 
         val dm = application.resources.displayMetrics
         val density = dm.density.coerceAtLeast(1f)
@@ -2081,7 +2088,12 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                 ptyCols = estCols,
                 ptyRows = estRows,
                 ptyWidthPx = availWidthPx,
-                ptyHeightPx = availHeightPx
+                ptyHeightPx = availHeightPx,
+                appUpdate = it.appUpdate.copy(
+                    currentVersion = currentVersion,
+                    githubRepo = savedUpdateRepo,
+                    autoCheckEnabled = savedAutoCheckUpdates
+                )
             )
         }
 
@@ -2095,6 +2107,21 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                     selectedProfileIndex = if (state.profiles.isEmpty()) selectedIdx else state.selectedProfileIndex,
                     isLoadingProfiles = false
                 )
+            }
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            AppUpdater.cleanupOldUpdateApks(application.cacheDir)
+            val hasToken = loadGithubUpdateToken().isNotBlank()
+            _uiState.update { state ->
+                state.copy(
+                    appUpdate = state.appUpdate.copy(hasToken = hasToken)
+                )
+            }
+            val lastCheckMs = prefs.getLong(KEY_LAST_UPDATE_CHECK_MS, 0L)
+            val elapsedMs = System.currentTimeMillis() - lastCheckMs
+            if (hasToken && savedAutoCheckUpdates && elapsedMs >= AUTO_CHECK_INTERVAL_MS) {
+                checkForAppUpdate(silent = true)
             }
         }
     }
@@ -2234,6 +2261,318 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
     }
 
     private var saveSuccessJob: Job? = null
+    private var updateJob: Job? = null
+
+    private fun loadGithubUpdateToken(): String =
+        KeyStoreCrypto.decrypt(prefs.getString(KEY_GITHUB_UPDATE_TOKEN, "") ?: "").trim()
+
+    fun openUpdateDialog() {
+        _uiState.update { state ->
+            state.copy(appUpdate = state.appUpdate.copy(isDialogOpen = true))
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        _uiState.update { state ->
+            state.copy(appUpdate = state.appUpdate.copy(isDialogOpen = false))
+        }
+    }
+
+    fun saveGithubUpdateConfig(repo: String, newToken: String?, autoCheck: Boolean) {
+        val normalizedRepo = repo.trim().ifBlank { DEFAULT_GITHUB_REPO }
+        if (!isValidGithubRepo(normalizedRepo)) {
+            _uiState.update { state ->
+                state.copy(
+                    appUpdate = state.appUpdate.copy(
+                        errorMessage = "Invalid GitHub repository. Use owner/repo format.",
+                        statusMessage = null
+                    )
+                )
+            }
+            return
+        }
+
+        val trimmedNewToken = newToken?.trim().orEmpty()
+        try {
+            val editor = prefs.edit()
+                .putString(KEY_GITHUB_UPDATE_REPO, normalizedRepo)
+                .putBoolean(KEY_AUTO_CHECK_UPDATES, autoCheck)
+            if (trimmedNewToken.isNotEmpty()) {
+                editor.putString(KEY_GITHUB_UPDATE_TOKEN, KeyStoreCrypto.encrypt(trimmedNewToken))
+            }
+            editor.apply()
+
+            val hasToken = trimmedNewToken.isNotEmpty() || _uiState.value.appUpdate.hasToken
+            _uiState.update { state ->
+                state.copy(
+                    appUpdate = state.appUpdate.copy(
+                        githubRepo = normalizedRepo,
+                        hasToken = hasToken,
+                        autoCheckEnabled = autoCheck,
+                        errorMessage = null,
+                        statusMessage = "GitHub update settings saved"
+                    )
+                )
+            }
+        } catch (e: Exception) {
+            _uiState.update { state ->
+                state.copy(
+                    appUpdate = state.appUpdate.copy(
+                        errorMessage = "Failed to save GitHub settings: ${e.message}",
+                        statusMessage = null
+                    )
+                )
+            }
+        }
+    }
+
+    fun clearGithubUpdateToken() {
+        updateJob?.cancel()
+        updateJob = null
+        prefs.edit()
+            .remove(KEY_GITHUB_UPDATE_TOKEN)
+            .remove(KEY_LAST_UPDATE_CHECK_MS)
+            .apply()
+        val cacheDir = getApplication<Application>().cacheDir
+        viewModelScope.launch(Dispatchers.IO) {
+            AppUpdater.cleanupOldUpdateApks(cacheDir)
+        }
+        _uiState.update { state ->
+            state.copy(
+                appUpdate = state.appUpdate.copy(
+                    hasToken = false,
+                    phase = UpdatePhase.IDLE,
+                    availableRelease = null,
+                    downloadedApkPath = null,
+                    downloadedBytes = 0L,
+                    totalBytes = 0L,
+                    errorMessage = null,
+                    statusMessage = "GitHub token removed"
+                )
+            )
+        }
+    }
+
+    fun setAutoCheckUpdates(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_CHECK_UPDATES, enabled).apply()
+        _uiState.update { state ->
+            state.copy(appUpdate = state.appUpdate.copy(autoCheckEnabled = enabled))
+        }
+    }
+
+    fun checkForAppUpdate(silent: Boolean = false) {
+        val currentUpdate = _uiState.value.appUpdate
+        if (currentUpdate.phase == UpdatePhase.DOWNLOADING) return
+        updateJob?.cancel()
+
+        val repo = currentUpdate.githubRepo.trim().ifBlank { DEFAULT_GITHUB_REPO }
+        val currentVersion = currentUpdate.currentVersion.ifBlank {
+            AppUpdater.getInstalledVersionName(getApplication())
+        }
+
+        updateJob = viewModelScope.launch(Dispatchers.IO) {
+            val token = loadGithubUpdateToken()
+            if (token.isBlank()) {
+                if (!silent) {
+                    _uiState.update { state ->
+                        state.copy(
+                            appUpdate = state.appUpdate.copy(
+                                hasToken = false,
+                                phase = UpdatePhase.ERROR,
+                                errorMessage = "Add a GitHub Personal Access Token to check for updates.",
+                                statusMessage = null
+                            )
+                        )
+                    }
+                }
+                return@launch
+            }
+
+            if (!silent) {
+                _uiState.update { state ->
+                    state.copy(
+                        appUpdate = state.appUpdate.copy(
+                            hasToken = true,
+                            phase = UpdatePhase.CHECKING,
+                            errorMessage = null,
+                            statusMessage = null
+                        )
+                    )
+                }
+            }
+
+            val result = AppUpdater.fetchLatestRelease(repo, token, currentVersion)
+            result.onSuccess { release ->
+                prefs.edit().putLong(KEY_LAST_UPDATE_CHECK_MS, System.currentTimeMillis()).apply()
+                if (isNewerVersion(release.tagName, currentVersion)) {
+                    _uiState.update { state ->
+                        val sameDownloaded = state.appUpdate.availableRelease?.tagName == release.tagName &&
+                            state.appUpdate.downloadedApkPath?.let { File(it).isFile } == true
+                        state.copy(
+                            appUpdate = state.appUpdate.copy(
+                                phase = if (sameDownloaded) UpdatePhase.READY_TO_INSTALL else UpdatePhase.UPDATE_AVAILABLE,
+                                availableRelease = release,
+                                downloadedApkPath = if (sameDownloaded) state.appUpdate.downloadedApkPath else null,
+                                downloadedBytes = if (sameDownloaded) state.appUpdate.downloadedBytes else 0L,
+                                totalBytes = if (sameDownloaded) state.appUpdate.totalBytes else release.assetSizeBytes,
+                                errorMessage = null,
+                                statusMessage = null
+                            )
+                        )
+                    }
+                } else if (!silent) {
+                    _uiState.update { state ->
+                        state.copy(
+                            appUpdate = state.appUpdate.copy(
+                                phase = UpdatePhase.UP_TO_DATE,
+                                availableRelease = release,
+                                downloadedApkPath = null,
+                                errorMessage = null,
+                                statusMessage = "PiSSH v$currentVersion is up to date."
+                            )
+                        )
+                    }
+                }
+            }.onFailure { error ->
+                if (error is CancellationException) throw error
+                if (!silent) {
+                    _uiState.update { state ->
+                        state.copy(
+                            appUpdate = state.appUpdate.copy(
+                                phase = UpdatePhase.ERROR,
+                                errorMessage = error.message ?: "Failed to check for updates.",
+                                statusMessage = null
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun downloadAppUpdate() {
+        val currentUpdate = _uiState.value.appUpdate
+        val release = currentUpdate.availableRelease ?: return
+        if (currentUpdate.phase == UpdatePhase.DOWNLOADING) return
+        updateJob?.cancel()
+
+        val cacheDir = getApplication<Application>().cacheDir
+        val currentVersion = currentUpdate.currentVersion.ifBlank {
+            AppUpdater.getInstalledVersionName(getApplication())
+        }
+
+        updateJob = viewModelScope.launch(Dispatchers.IO) {
+            val token = loadGithubUpdateToken()
+            if (token.isBlank()) {
+                _uiState.update { state ->
+                    state.copy(
+                        appUpdate = state.appUpdate.copy(
+                            hasToken = false,
+                            phase = UpdatePhase.ERROR,
+                            errorMessage = "Add a GitHub Personal Access Token to download updates.",
+                            statusMessage = null
+                        )
+                    )
+                }
+                return@launch
+            }
+
+            _uiState.update { state ->
+                state.copy(
+                    appUpdate = state.appUpdate.copy(
+                        phase = UpdatePhase.DOWNLOADING,
+                        downloadedApkPath = null,
+                        downloadedBytes = 0L,
+                        totalBytes = release.assetSizeBytes,
+                        errorMessage = null,
+                        statusMessage = null
+                    )
+                )
+            }
+
+            val result = AppUpdater.downloadReleaseApk(
+                release = release,
+                token = token,
+                cacheDir = cacheDir,
+                currentVersion = currentVersion,
+                onProgress = { downloaded, total ->
+                    _uiState.update { state ->
+                        state.copy(
+                            appUpdate = state.appUpdate.copy(
+                                downloadedBytes = downloaded,
+                                totalBytes = total
+                            )
+                        )
+                    }
+                }
+            )
+
+            result.onSuccess { file ->
+                val size = file.length()
+                _uiState.update { state ->
+                    state.copy(
+                        appUpdate = state.appUpdate.copy(
+                            phase = UpdatePhase.READY_TO_INSTALL,
+                            downloadedApkPath = file.absolutePath,
+                            downloadedBytes = size,
+                            totalBytes = size,
+                            errorMessage = null,
+                            statusMessage = "Download complete. Ready to install."
+                        )
+                    )
+                }
+            }.onFailure { error ->
+                if (error is CancellationException) throw error
+                _uiState.update { state ->
+                    state.copy(
+                        appUpdate = state.appUpdate.copy(
+                            phase = UpdatePhase.ERROR,
+                            downloadedApkPath = null,
+                            errorMessage = error.message ?: "Failed to download update.",
+                            statusMessage = null
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelAppUpdateDownload() {
+        updateJob?.cancel()
+        updateJob = null
+        val cacheDir = getApplication<Application>().cacheDir
+        viewModelScope.launch(Dispatchers.IO) {
+            AppUpdater.cleanupOldUpdateApks(cacheDir)
+        }
+        _uiState.update { state ->
+            val nextPhase = if (state.appUpdate.availableRelease != null) {
+                UpdatePhase.UPDATE_AVAILABLE
+            } else {
+                UpdatePhase.IDLE
+            }
+            state.copy(
+                appUpdate = state.appUpdate.copy(
+                    phase = nextPhase,
+                    downloadedApkPath = null,
+                    downloadedBytes = 0L,
+                    totalBytes = state.appUpdate.availableRelease?.assetSizeBytes ?: 0L,
+                    errorMessage = null,
+                    statusMessage = "Download cancelled"
+                )
+            )
+        }
+    }
+
+    fun setAppUpdateError(message: String) {
+        _uiState.update { state ->
+            state.copy(
+                appUpdate = state.appUpdate.copy(
+                    errorMessage = message,
+                    statusMessage = null
+                )
+            )
+        }
+    }
 
     fun startCreateProfile() {
         val nextId = getNextProfileId()
@@ -3576,6 +3915,7 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
             session.frameFlushJob?.cancel()
         }
         saveSuccessJob?.cancel()
+        updateJob?.cancel()
         super.onCleared()
     }
 
@@ -3587,6 +3927,11 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
         private const val KEY_FONT_SIZE_SP = "terminal_font_size_sp"
         private const val KEY_KEEP_SCREEN_ON = "terminal_keep_screen_on"
         private const val KEY_SKIP_DISCONNECT_CONFIRM = "skip_disconnect_confirm"
+        private const val KEY_GITHUB_UPDATE_REPO = "github_update_repo"
+        private const val KEY_GITHUB_UPDATE_TOKEN = "github_update_token"
+        private const val KEY_AUTO_CHECK_UPDATES = "github_auto_check_updates"
+        private const val KEY_LAST_UPDATE_CHECK_MS = "github_last_update_check_ms"
+        private const val AUTO_CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L
         private const val FRAME_INTERVAL_NS = 16_000_000L
         const val MIN_FONT_SIZE_SP = 8f
         const val MAX_FONT_SIZE_SP = 22f

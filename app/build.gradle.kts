@@ -11,8 +11,8 @@ android {
         applicationId = "com.minimal.pissh"
         minSdk = 26
         targetSdk = 34
-        versionCode = 15
-        versionName = "1.0.14"
+        versionCode = 16
+        versionName = "1.0.15"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -103,4 +103,5 @@ dependencies {
     // Unit testing
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1")
+    testImplementation("org.json:json:20240303")
 }

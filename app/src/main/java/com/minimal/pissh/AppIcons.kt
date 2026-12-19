@@ -415,6 +415,26 @@ object AppIcons {
         }
     }
 
+    val Download: ImageVector by lazy {
+        materialIcon("AppIcons.Download") {
+            moveTo(5f, 20f)
+            horizontalLineToRelative(14f)
+            verticalLineToRelative(-2f)
+            horizontalLineTo(5f)
+            verticalLineTo(20f)
+            close()
+            moveTo(19f, 9f)
+            horizontalLineToRelative(-4f)
+            verticalLineTo(3f)
+            horizontalLineTo(9f)
+            verticalLineToRelative(6f)
+            horizontalLineTo(5f)
+            lineToRelative(7f, 7f)
+            lineTo(19f, 9f)
+            close()
+        }
+    }
+
     private inline fun materialIcon(
         name: String,
         block: PathBuilder.() -> Unit

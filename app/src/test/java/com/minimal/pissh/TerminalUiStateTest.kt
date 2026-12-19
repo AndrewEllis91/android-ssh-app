@@ -103,6 +103,11 @@ class TerminalUiStateTest {
         assertNull(state.activeTab)
         assertEquals(0, state.connectedTabCount)
         assertFalse(state.skipDisconnectConfirm)
+        assertFalse(state.appUpdate.isDialogOpen)
+        assertEquals(UpdatePhase.IDLE, state.appUpdate.phase)
+        assertEquals(DEFAULT_GITHUB_REPO, state.appUpdate.githubRepo)
+        assertFalse(state.appUpdate.hasToken)
+        assertTrue(state.appUpdate.autoCheckEnabled)
     }
 
     @Test

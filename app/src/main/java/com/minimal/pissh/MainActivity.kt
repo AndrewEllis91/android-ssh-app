@@ -241,7 +241,16 @@ class MainActivity : ComponentActivity() {
                             onShowError = viewModel::setErrorMessage,
                             onToggleKeepScreenOn = viewModel::toggleKeepScreenOn,
                             onReturnToTerminal = viewModel::returnToTerminal,
-                            onSetSkipDisconnectConfirm = viewModel::setSkipDisconnectConfirm
+                            onSetSkipDisconnectConfirm = viewModel::setSkipDisconnectConfirm,
+                            onOpenUpdateDialog = viewModel::openUpdateDialog,
+                            onDismissUpdateDialog = viewModel::dismissUpdateDialog,
+                            onSaveGithubUpdateConfig = viewModel::saveGithubUpdateConfig,
+                            onClearGithubUpdateToken = viewModel::clearGithubUpdateToken,
+                            onSetAutoCheckUpdates = viewModel::setAutoCheckUpdates,
+                            onCheckForUpdate = { viewModel.checkForAppUpdate(silent = false) },
+                            onDownloadUpdate = viewModel::downloadAppUpdate,
+                            onCancelUpdateDownload = viewModel::cancelAppUpdateDownload,
+                            onSetUpdateError = viewModel::setAppUpdateError
                         )
                     }
 

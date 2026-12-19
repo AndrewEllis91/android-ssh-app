@@ -1,6 +1,8 @@
 package com.minimal.pissh
 
+import android.content.Intent
 import android.net.Uri
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -45,6 +47,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.outlined.Clear
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Info
@@ -69,6 +72,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeTopAppBar
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -81,6 +85,7 @@ import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -110,6 +115,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.io.File
 
 @Composable
 fun ConnectionScreen(
@@ -129,7 +135,16 @@ fun ConnectionScreen(
     onToggleKeepScreenOn: () -> Unit = {},
     onDismissSaveSuccess: () -> Unit = {},
     onReturnToTerminal: (Int?) -> Unit = {},
-    onSetSkipDisconnectConfirm: (Boolean) -> Unit = {}
+    onSetSkipDisconnectConfirm: (Boolean) -> Unit = {},
+    onOpenUpdateDialog: () -> Unit = {},
+    onDismissUpdateDialog: () -> Unit = {},
+    onSaveGithubUpdateConfig: (String, String?, Boolean) -> Unit = { _, _, _ -> },
+    onClearGithubUpdateToken: () -> Unit = {},
+    onSetAutoCheckUpdates: (Boolean) -> Unit = {},
+    onCheckForUpdate: () -> Unit = {},
+    onDownloadUpdate: () -> Unit = {},
+    onCancelUpdateDownload: () -> Unit = {},
+    onSetUpdateError: (String) -> Unit = {}
 ) {
     Box(modifier = Modifier.fillMaxSize()) {
         if (uiState.isEditorOpen) {
@@ -156,7 +171,23 @@ fun ConnectionScreen(
                 onMoveProfileUp = onMoveProfileUp,
                 onMoveProfileDown = onMoveProfileDown,
                 onReturnToTerminal = onReturnToTerminal,
-                onSetSkipDisconnectConfirm = onSetSkipDisconnectConfirm
+                onSetSkipDisconnectConfirm = onSetSkipDisconnectConfirm,
+                onOpenUpdateDialog = onOpenUpdateDialog
+            )
+        }
+
+        if (uiState.appUpdate.isDialogOpen) {
+            AppUpdateDialog(
+                appUpdate = uiState.appUpdate,
+                connectedTabCount = uiState.connectedTabCount,
+                onDismiss = onDismissUpdateDialog,
+                onSaveConfig = onSaveGithubUpdateConfig,
+                onClearToken = onClearGithubUpdateToken,
+                onSetAutoCheck = onSetAutoCheckUpdates,
+                onCheckForUpdate = onCheckForUpdate,
+                onDownloadUpdate = onDownloadUpdate,
+                onCancelDownload = onCancelUpdateDownload,
+                onSetError = onSetUpdateError
             )
         }
 
@@ -201,7 +232,8 @@ private fun ConnectionListScreen(
     onMoveProfileUp: (Int) -> Unit,
     onMoveProfileDown: (Int) -> Unit,
     onReturnToTerminal: (Int?) -> Unit,
-    onSetSkipDisconnectConfirm: (Boolean) -> Unit
+    onSetSkipDisconnectConfirm: (Boolean) -> Unit,
+    onOpenUpdateDialog: () -> Unit = {}
 ) {
     val haptics = LocalHapticFeedback.current
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
@@ -287,6 +319,44 @@ private fun ConnectionListScreen(
                                     showOverflowMenu = false
                                 }
                             )
+                            HorizontalDivider()
+                            val updateReady = uiState.appUpdate.phase == UpdatePhase.UPDATE_AVAILABLE ||
+                                uiState.appUpdate.phase == UpdatePhase.READY_TO_INSTALL
+                            DropdownMenuItem(
+                                text = { Text("App Updates") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = AppIcons.Download,
+                                        contentDescription = null,
+                                        tint = if (updateReady) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                },
+                                trailingIcon = {
+                                    if (updateReady) {
+                                        Text(
+                                            text = "Update",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    } else if (uiState.appUpdate.currentVersion.isNotBlank()) {
+                                        Text(
+                                            text = "v${uiState.appUpdate.currentVersion}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onOpenUpdateDialog()
+                                }
+                            )
                         }
                     }
                 },
@@ -332,6 +402,76 @@ private fun ConnectionListScreen(
                             onReturnToTerminal(null)
                         }
                     )
+                }
+            }
+
+            // App Update Available Banner
+            val availableRelease = uiState.appUpdate.availableRelease
+            if (availableRelease != null && (
+                    uiState.appUpdate.phase == UpdatePhase.UPDATE_AVAILABLE ||
+                        uiState.appUpdate.phase == UpdatePhase.READY_TO_INSTALL
+                    )
+            ) {
+                item(key = "app_update_banner") {
+                    val isReady = uiState.appUpdate.phase == UpdatePhase.READY_TO_INSTALL
+                    Card(
+                        shape = RoundedCornerShape(20.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.primaryContainer
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onOpenUpdateDialog() }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(
+                                imageVector = AppIcons.Download,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (isReady) {
+                                        "Update ready: ${availableRelease.tagName}"
+                                    } else {
+                                        "Update available: ${availableRelease.tagName}"
+                                    },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = if (isReady) {
+                                        "Downloaded and ready to install"
+                                    } else {
+                                        "Tap to view release notes and update"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            FilledTonalButton(
+                                onClick = onOpenUpdateDialog,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier.height(34.dp)
+                            ) {
+                                Text(
+                                    text = if (isReady) "Install" else "Update",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1923,4 +2063,517 @@ private fun MaterialYouPillTextField(
         ),
         modifier = modifier
     )
+}
+
+@Composable
+private fun AppUpdateDialog(
+    appUpdate: AppUpdateUiState,
+    connectedTabCount: Int,
+    onDismiss: () -> Unit,
+    onSaveConfig: (repo: String, newToken: String?, autoCheck: Boolean) -> Unit,
+    onClearToken: () -> Unit,
+    onSetAutoCheck: (Boolean) -> Unit,
+    onCheckForUpdate: () -> Unit,
+    onDownloadUpdate: () -> Unit,
+    onCancelDownload: () -> Unit,
+    onSetError: (String) -> Unit
+) {
+    val context = LocalContext.current
+    var repoInput by remember(appUpdate.githubRepo) { mutableStateOf(appUpdate.githubRepo) }
+    var tokenInput by remember { mutableStateOf("") }
+    var tokenVisible by remember { mutableStateOf(false) }
+    var showConfig by remember(appUpdate.hasToken) { mutableStateOf(!appUpdate.hasToken) }
+
+    LaunchedEffect(appUpdate.hasToken) {
+        if (!appUpdate.hasToken) {
+            showConfig = true
+        }
+    }
+
+    val launchInstaller: (File) -> Unit = { apkFile ->
+        runCatching {
+            val intent = AppUpdater.createInstallApkIntent(context, apkFile)
+            context.startActivity(intent)
+        }.onFailure { error ->
+            onSetError("Unable to launch installer: ${error.message}")
+        }
+    }
+
+    val unknownSourcesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        val apkFile = appUpdate.downloadedApkPath?.let { File(it) }
+        if (context.packageManager.canRequestPackageInstalls() && apkFile != null && apkFile.isFile) {
+            launchInstaller(apkFile)
+        } else if (!context.packageManager.canRequestPackageInstalls()) {
+            onSetError("Allow \"Install unknown apps\" for PiSSH to install updates.")
+        }
+    }
+
+    val triggerInstall = {
+        val apkFile = appUpdate.downloadedApkPath?.let { File(it) }
+        if (apkFile == null || !apkFile.isFile) {
+            onSetError("Downloaded APK file is missing. Please download the update again.")
+        } else if (!context.packageManager.canRequestPackageInstalls()) {
+            val settingsIntent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${context.packageName}")
+            )
+            unknownSourcesLauncher.launch(settingsIntent)
+        } else {
+            launchInstaller(apkFile)
+        }
+    }
+
+    val isDownloading = appUpdate.phase == UpdatePhase.DOWNLOADING
+    val isChecking = appUpdate.phase == UpdatePhase.CHECKING
+    val release = appUpdate.availableRelease
+
+    AlertDialog(
+        onDismissRequest = {
+            if (!isDownloading) onDismiss()
+        },
+        icon = {
+            Icon(
+                imageVector = AppIcons.Download,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(28.dp)
+            )
+        },
+        title = {
+            Text(text = "App Updates")
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Installed: v${appUpdate.currentVersion.ifBlank { "unknown" }}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (appUpdate.hasToken) {
+                        TextButton(
+                            onClick = { showConfig = !showConfig },
+                            enabled = !isDownloading,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = if (showConfig) "Hide Config" else "Configure",
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
+                }
+
+                // Release / progress status section
+                when (appUpdate.phase) {
+                    UpdatePhase.CHECKING -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.padding(vertical = 4.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp
+                            )
+                            Text(
+                                text = "Checking GitHub Releases...",
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                        }
+                    }
+                    UpdatePhase.UP_TO_DATE -> {
+                        Card(
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.secondaryContainer
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.CheckCircle,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "You're up to date (v${appUpdate.currentVersion})",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                            }
+                        }
+                    }
+                    UpdatePhase.UPDATE_AVAILABLE -> {
+                        if (release != null) {
+                            Card(
+                                shape = RoundedCornerShape(16.dp),
+                                colors = CardDefaults.cardColors(
+                                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = "${release.releaseName} (${release.tagName})",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = buildString {
+                                            append(release.assetName)
+                                            if (release.assetSizeBytes > 0L) {
+                                                append(" • ")
+                                                append(formatByteSize(release.assetSizeBytes))
+                                            }
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    if (release.releaseNotes.isNotBlank()) {
+                                        HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(120.dp)
+                                                .verticalScroll(rememberScrollState())
+                                        ) {
+                                            Text(
+                                                text = release.releaseNotes,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            if (connectedTabCount > 0) {
+                                ActiveSessionsInstallWarning()
+                            }
+                        }
+                    }
+                    UpdatePhase.DOWNLOADING -> {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "Downloading ${release?.tagName ?: "update"}...",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium
+                            )
+                            val total = appUpdate.totalBytes
+                            val downloaded = appUpdate.downloadedBytes
+                            if (total > 0L) {
+                                LinearProgressIndicator(
+                                    progress = { (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Text(
+                                    text = "${formatByteSize(downloaded)} / ${formatByteSize(total)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            } else {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                Text(
+                                    text = "${formatByteSize(downloaded)} downloaded",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                    UpdatePhase.READY_TO_INSTALL -> {
+                        Card(
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.primaryContainer
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.CheckCircle,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "${release?.tagName ?: "Update"} downloaded and ready to install.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            }
+                        }
+                        if (connectedTabCount > 0) {
+                            ActiveSessionsInstallWarning()
+                        }
+                    }
+                    UpdatePhase.ERROR, UpdatePhase.IDLE -> Unit
+                }
+
+                // Error / Status Banner inside dialog
+                if (!appUpdate.errorMessage.isNullOrBlank()) {
+                    Card(
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Warning,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = appUpdate.errorMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+                    }
+                } else if (
+                    !appUpdate.statusMessage.isNullOrBlank() &&
+                    appUpdate.phase != UpdatePhase.UP_TO_DATE &&
+                    appUpdate.phase != UpdatePhase.READY_TO_INSTALL
+                ) {
+                    Card(
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHighest
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Info,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = appUpdate.statusMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+
+                // GitHub private repo configuration
+                if (showConfig) {
+                    HorizontalDivider()
+                    Text(
+                        text = "GitHub Repository",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Use a fine-grained GitHub Personal Access Token with read-only Contents access for your private repo. It is encrypted with Android Keystore.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    MaterialYouPillTextField(
+                        value = repoInput,
+                        onValueChange = { repoInput = it },
+                        label = "Repository (owner/repo)",
+                        placeholder = DEFAULT_GITHUB_REPO,
+                        isMonospace = true,
+                        enabled = !isDownloading,
+                        keyboardOptions = KeyboardOptions(
+                            capitalization = KeyboardCapitalization.None,
+                            autoCorrect = false,
+                            imeAction = ImeAction.Next
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    MaterialYouPillTextField(
+                        value = tokenInput,
+                        onValueChange = { tokenInput = it },
+                        label = "GitHub Token (PAT)",
+                        placeholder = if (appUpdate.hasToken) "Enter new token to replace" else "github_pat_...",
+                        isMonospace = true,
+                        isPassword = true,
+                        passwordVisible = tokenVisible,
+                        onTogglePasswordVisibility = { tokenVisible = !tokenVisible },
+                        enabled = !isDownloading,
+                        keyboardOptions = KeyboardOptions(
+                            capitalization = KeyboardCapitalization.None,
+                            autoCorrect = false,
+                            keyboardType = KeyboardType.Password,
+                            imeAction = ImeAction.Done
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Check on launch",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Switch(
+                            checked = appUpdate.autoCheckEnabled,
+                            onCheckedChange = onSetAutoCheck,
+                            enabled = !isDownloading
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilledTonalButton(
+                            onClick = {
+                                val candidateRepo = repoInput.trim().ifBlank { DEFAULT_GITHUB_REPO }
+                                onSaveConfig(candidateRepo, tokenInput.ifBlank { null }, appUpdate.autoCheckEnabled)
+                                if (isValidGithubRepo(candidateRepo)) {
+                                    tokenInput = ""
+                                    tokenVisible = false
+                                    showConfig = false
+                                }
+                            },
+                            enabled = !isDownloading,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Save")
+                        }
+                        if (appUpdate.hasToken) {
+                            OutlinedButton(
+                                onClick = {
+                                    tokenInput = ""
+                                    tokenVisible = false
+                                    onClearToken()
+                                },
+                                enabled = !isDownloading
+                            ) {
+                                Text(
+                                    text = "Remove Token",
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            when (appUpdate.phase) {
+                UpdatePhase.DOWNLOADING -> {
+                    Button(
+                        onClick = onCancelDownload,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError
+                        )
+                    ) {
+                        Text("Cancel Download")
+                    }
+                }
+                UpdatePhase.READY_TO_INSTALL -> {
+                    Button(onClick = triggerInstall) {
+                        Text("Install")
+                    }
+                }
+                UpdatePhase.UPDATE_AVAILABLE -> {
+                    Button(onClick = onDownloadUpdate) {
+                        Text("Download")
+                    }
+                }
+                UpdatePhase.CHECKING -> {
+                    Button(onClick = {}, enabled = false) {
+                        Text("Checking...")
+                    }
+                }
+                UpdatePhase.IDLE, UpdatePhase.UP_TO_DATE, UpdatePhase.ERROR -> {
+                    Button(
+                        onClick = onCheckForUpdate,
+                        enabled = appUpdate.hasToken && !isChecking
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Check for Updates")
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close")
+            }
+        }
+    )
+}
+
+@Composable
+private fun ActiveSessionsInstallWarning() {
+    Card(
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f)
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier.padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.Warning,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onErrorContainer,
+                modifier = Modifier.size(16.dp)
+            )
+            Text(
+                text = "Installing will restart PiSSH and close active SSH sessions.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer
+            )
+        }
+    }
 }
